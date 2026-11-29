@@ -11,8 +11,8 @@ use crate::utils::encryption::valid_encryption_format;
 use crate::utils::master_key::KeyBytes;
 
 /// The settings schema, embedded at compile time. This file is the single
-/// source of truth for the shape, defaults, scope and capabilities of the
-/// global settings document; `config.toml` is always a concrete instance of it.
+/// source of truth for the global settings document and the per-user setting
+/// keys; `config.toml` is always a concrete instance of the global document.
 const SETTINGS_SCHEMA_TOML: &str = include_str!("../../../../assets/docs/settings_schema.toml");
 
 /// Version reported for a config document that carries no `schema_version`.
@@ -43,15 +43,33 @@ impl SettingSpec {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UserSettingSpec {
+    pub kind: String,
+    pub values: Vec<String>,
+    pub default: Value,
+    pub secret: bool,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
 #[derive(Debug)]
 pub struct Schema {
     pub version: u64,
     pub entries: Vec<(String, SettingSpec)>,
+    pub user_entries: Vec<(String, UserSettingSpec)>,
 }
 
 impl Schema {
     pub fn spec(&self, path: &str) -> Option<&SettingSpec> {
         self.entries.iter().find(|(p, _)| p == path).map(|(_, s)| s)
+    }
+
+    pub fn user_spec(&self, key: &str) -> Option<&UserSettingSpec> {
+        self.user_entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, s)| s)
     }
 
     fn any(&self, path: &str, predicate: impl Fn(&SettingSpec) -> bool) -> bool {
@@ -76,7 +94,10 @@ fn is_item_path(path: &str) -> bool {
 #[derive(serde::Deserialize)]
 struct RawSchema {
     version: u64,
-    settings: Map<String, Value>,
+    #[serde(default)]
+    settings: toml::Table,
+    #[serde(default)]
+    user_settings: toml::Table,
 }
 
 #[derive(serde::Deserialize)]
@@ -101,15 +122,73 @@ struct RawSpec {
     max: Option<f64>,
 }
 
+const SPEC_KEYS: &[&str] = &[
+    "type",
+    "values",
+    "default",
+    "scope",
+    "admin",
+    "secret",
+    "web_local",
+    "min",
+    "max",
+    "item",
+];
+
+fn flatten_schema(table: &toml::Table, prefix: &str, out: &mut Vec<(String, RawSpec)>) {
+    for (key, value) in table {
+        let Some(node) = value.as_table() else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        flatten_node(node, &path, out);
+    }
+}
+
+fn flatten_node(node: &toml::Table, path: &str, out: &mut Vec<(String, RawSpec)>) {
+    if node.contains_key("type") {
+        let spec: RawSpec = toml::Value::Table(node.clone())
+            .try_into()
+            .unwrap_or_else(|e| panic!("invalid settings schema entry `{path}`: {e}"));
+        let is_array = spec.kind == "array";
+        out.push((path.to_string(), spec));
+        for (key, value) in node {
+            if SPEC_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let Some(child) = value.as_table() else {
+                continue;
+            };
+            let child_path = if is_array && key == "items" {
+                format!("{path}[]")
+            } else {
+                format!("{path}.{key}")
+            };
+            flatten_node(child, &child_path, out);
+        }
+    } else {
+        for (key, value) in node {
+            let Some(child) = value.as_table() else {
+                continue;
+            };
+            flatten_node(child, &format!("{path}.{key}"), out);
+        }
+    }
+}
+
 pub static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     let raw: RawSchema = toml::from_str(SETTINGS_SCHEMA_TOML)
         .expect("assets/docs/settings_schema.toml is not valid TOML");
-    let mut entries: Vec<(String, SettingSpec)> = raw
-        .settings
+
+    let mut raw_entries = Vec::new();
+    flatten_schema(&raw.settings, "", &mut raw_entries);
+    let entries = raw_entries
         .into_iter()
-        .map(|(path, value)| {
-            let spec: RawSpec = serde_json::from_value(value)
-                .unwrap_or_else(|e| panic!("invalid settings schema entry `{path}`: {e}"));
+        .map(|(path, spec)| {
             (
                 path,
                 SettingSpec {
@@ -126,24 +205,39 @@ pub static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
             )
         })
         .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut raw_user_entries = Vec::new();
+    flatten_schema(&raw.user_settings, "", &mut raw_user_entries);
+    let user_entries = raw_user_entries
+        .into_iter()
+        .map(|(key, spec)| {
+            (
+                key,
+                UserSettingSpec {
+                    kind: spec.kind,
+                    values: spec.values,
+                    default: spec.default,
+                    secret: spec.secret,
+                    min: spec.min,
+                    max: spec.max,
+                },
+            )
+        })
+        .collect();
+
     Schema {
         version: raw.version,
         entries,
+        user_entries,
     }
 });
 
-/// Per-user setting keys whose value is stored encrypted at rest. The value is
-/// encrypted before it is written and decrypted when it is read back, so the
-/// plaintext never leaves the process.
-///
-/// These keys are unrelated to the settings schema above: per-user settings are
-/// flat key/value rows in the database, not part of the config document.
-pub const SECRET_USER_SETTING_KEYS: &[&str] = &["listenbrainz_token"];
-
 /// Returns true when the per-user setting `key` holds a secret value.
+///
+/// Per-user settings are flat key/value rows in the database, not part of the
+/// config document; the schema only marks which keys must be encrypted.
 pub fn is_secret_user_setting(key: &str) -> bool {
-    SECRET_USER_SETTING_KEYS.contains(&key)
+    SCHEMA.user_spec(key).map(|s| s.secret).unwrap_or(false)
 }
 
 /// Prepares a per-user setting value for storage.
@@ -285,12 +379,15 @@ pub fn strip_paths(value: &Value, should_strip: impl Fn(&str) -> bool) -> Value 
                 }
                 Value::Object(out)
             }
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|i| walk(i, prefix, should_strip))
-                    .collect(),
-            ),
+            Value::Array(items) => {
+                let item_prefix = format!("{prefix}[]");
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|i| walk(i, &item_prefix, should_strip))
+                        .collect(),
+                )
+            }
             other => other.clone(),
         }
     }
@@ -759,6 +856,91 @@ mod tests {
     }
 
     #[test]
+    fn user_settings_are_flat_and_declared() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, spec) in &SCHEMA.user_entries {
+            assert!(seen.insert(key.clone()), "duplicate user setting `{key}`");
+            assert!(
+                !key.contains('.') && !key.contains("[]"),
+                "user setting `{key}` must be a flat database key"
+            );
+            assert!(
+                value_matches_spec(
+                    &SettingSpec {
+                        kind: spec.kind.clone(),
+                        values: spec.values.clone(),
+                        default: spec.default.clone(),
+                        scope: String::new(),
+                        admin: false,
+                        secret: spec.secret,
+                        web_local: false,
+                        min: spec.min,
+                        max: spec.max,
+                    },
+                    &spec.default
+                ),
+                "`{key}` default {:?} does not match its type `{}`",
+                spec.default,
+                spec.kind
+            );
+        }
+        assert_eq!(
+            SCHEMA.user_spec("listenbrainz_token").map(|s| s.secret),
+            Some(true)
+        );
+        assert_eq!(
+            SCHEMA.user_spec("lyrics_prefersync").map(|s| s.secret),
+            Some(false)
+        );
+        assert!(is_secret_user_setting("listenbrainz_token"));
+        assert!(!is_secret_user_setting("lyrics_prefersync"));
+    }
+
+    #[test]
+    fn user_setting_secrets_are_encrypted_from_the_schema() {
+        let key = test_key();
+        let stored = encode_user_setting("listenbrainz_token", "token", &key);
+        assert!(stored.starts_with("NDK:"));
+        assert_eq!(
+            decode_user_setting("listenbrainz_token", &stored, &key),
+            "token"
+        );
+        assert_eq!(
+            encode_user_setting("lyrics_prefersync", "true", &key),
+            "true"
+        );
+    }
+
+    #[test]
+    fn schema_tree_flattens_to_dotted_paths_in_manifest_order() {
+        assert!(SCHEMA.spec("accounts.saved[].api_key").is_some());
+        assert!(SCHEMA.spec("accounts.saved[].username").is_some());
+        assert!(SCHEMA.spec("accounts.saved.items.api_key").is_none());
+        assert!(SCHEMA.spec("server.port").is_some());
+
+        let table: toml::Table = toml::from_str(
+            r#"
+[z]
+type = "bool"
+default = false
+
+[a]
+type = "bool"
+default = false
+"#,
+        )
+        .expect("table");
+        let mut out = Vec::new();
+        flatten_schema(&table, "", &mut out);
+        assert_eq!(
+            out.iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z", "a"]
+        );
+    }
+
+    #[test]
     fn defaults_fold_to_a_nested_document() {
         let defaults = default_settings();
         assert_eq!(
@@ -791,7 +973,20 @@ mod tests {
     #[test]
     fn stripping_is_path_aware() {
         let mut value = default_settings();
-        set_path(&mut value, "accounts.saved", serde_json::json!([]));
+        set_path(
+            &mut value,
+            "accounts.saved",
+            serde_json::json!([{
+                "id": "user-1",
+                "host": "127.0.0.1",
+                "port": 8181,
+                "username": "alice",
+                "display_name": "Alice",
+                "label": "alice@localhost",
+                "role": "admin",
+                "api_key": "account-secret"
+            }]),
+        );
         let stripped = strip_paths(&value, path_is_device);
         assert!(get_path(&stripped, "accounts.saved").is_none());
         assert!(get_path(&stripped, "library.organization.naming_pattern").is_some());
@@ -800,6 +995,13 @@ mod tests {
         let no_secrets = strip_paths(&value, path_is_secret);
         assert!(get_path(&no_secrets, "integrations.slskd.api_key").is_none());
         assert!(get_path(&no_secrets, "integrations.slskd.url").is_some());
+
+        let account = &no_secrets["accounts"]["saved"][0];
+        assert!(account.get("api_key").is_none());
+        assert_eq!(account["username"], "alice");
+        assert_eq!(account["host"], "127.0.0.1");
+        assert_eq!(account["port"], 8181);
+        assert_eq!(account["display_name"], "Alice");
     }
 
     #[test]

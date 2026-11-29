@@ -604,3 +604,52 @@ impl AppContext {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_config_omits_saved_account_api_keys_after_decryption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let context = AppContext::new(reqwest::Client::new());
+        context
+            .set_master_key(MasterKey::from_hex(&"11".repeat(32)).expect("key"))
+            .expect("install key");
+        context
+            .init_config(path.to_string_lossy().into_owned())
+            .await
+            .expect("init config");
+
+        let mut cfg = context.cfg().await.value.clone();
+        set_path(
+            &mut cfg,
+            "accounts.saved",
+            serde_json::json!([{
+                "id": "user-1",
+                "host": "127.0.0.1",
+                "port": 8181,
+                "username": "alice",
+                "display_name": "Alice",
+                "label": "alice@localhost",
+                "role": "admin",
+                "api_key": "account-secret"
+            }]),
+        );
+        context.update_config(&cfg).await.expect("update config");
+
+        let decrypted = context.cfg().await.value.clone();
+        assert_eq!(
+            decrypted["accounts"]["saved"][0]["api_key"].as_str(),
+            Some("account-secret")
+        );
+
+        let client = context.client_config().await;
+        let account = &client["accounts"]["saved"][0];
+        assert!(account.get("api_key").is_none());
+        assert_eq!(account["username"], "alice");
+        assert_eq!(account["host"], "127.0.0.1");
+        assert_eq!(account["port"], 8181);
+    }
+}

@@ -65,6 +65,23 @@ class SettingsManager {
   /// Flat manifest entries, keyed by dotted path.
   static Map<String, dynamic> _specs = {};
 
+  /// Per-user setting entries, keyed by their flat database key.
+  static Map<String, dynamic> _userSpecs = {};
+
+  /// Keys that describe a schema node rather than a child setting.
+  static const Set<String> _specKeys = {
+    'type',
+    'values',
+    'default',
+    'scope',
+    'admin',
+    'secret',
+    'web_local',
+    'min',
+    'max',
+    'item',
+  };
+
   /// Every declared path that is device-local, web-local or admin-only.
   static final List<String> _devicePaths = [];
   static final List<String> _webLocalPaths = [];
@@ -206,6 +223,42 @@ class SettingsManager {
   // Manifest
   // ---------------------------------------------------------------------------
 
+  /// Flattens the schema tree to dotted paths, using `[]` for array items.
+  static Map<String, dynamic> _flattenSettings(Map<String, dynamic> tree) {
+    final out = <String, dynamic>{};
+
+    void visitNode(Map<String, dynamic> node, String path) {
+      if (node.containsKey('type')) {
+        out[path] = node;
+        final isArray = node['type'] == 'array';
+        for (final entry in node.entries) {
+          if (_specKeys.contains(entry.key)) continue;
+          final child = entry.value;
+          if (child is! Map<String, dynamic>) continue;
+          final childPath = isArray && entry.key == 'items'
+              ? '$path[]'
+              : '$path.${entry.key}';
+          visitNode(child, childPath);
+        }
+        return;
+      }
+
+      for (final entry in node.entries) {
+        final child = entry.value;
+        if (child is! Map<String, dynamic>) continue;
+        final childPath = path.isEmpty ? entry.key : '$path.${entry.key}';
+        visitNode(child, childPath);
+      }
+    }
+
+    for (final entry in tree.entries) {
+      final child = entry.value;
+      if (child is! Map<String, dynamic>) continue;
+      visitNode(child, entry.key);
+    }
+    return out;
+  }
+
   /// Reads the manifest and folds its defaults into a nested document.
   static Future<void> _loadSchema() async {
     try {
@@ -213,7 +266,12 @@ class SettingsManager {
         await rootBundle.loadString(schemaAsset),
       ).toMap();
       schemaVersion = (raw['version'] as num?)?.toInt() ?? 1;
-      _specs = Map<String, dynamic>.from(raw['settings'] as Map);
+      _specs = raw['settings'] is Map<String, dynamic>
+          ? _flattenSettings(raw['settings'] as Map<String, dynamic>)
+          : <String, dynamic>{};
+      _userSpecs = raw['user_settings'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(raw['user_settings'] as Map)
+          : <String, dynamic>{};
 
       _devicePaths.clear();
       _webLocalPaths.clear();
@@ -234,6 +292,18 @@ class SettingsManager {
     } catch (e) {
       log('Error loading settings schema asset: $e', level: LogLevel.error);
     }
+  }
+
+  /// Returns the schema default for a per-user setting.
+  static dynamic userSettingDefault(String key) {
+    final spec = _userSpecs[key];
+    return spec is Map ? spec['default'] : null;
+  }
+
+  static String _userSettingString(String key, Map<String, String> settings) {
+    final stored = settings[key];
+    if (stored != null) return stored;
+    return userSettingDefault(key)?.toString() ?? '';
   }
 
   /// Returns the manifest default for a dotted path.
@@ -690,25 +760,25 @@ class SettingsManager {
     try {
       final settings = await BridgeService.instance.getAllUserSettings(userId);
 
-      if (settings.containsKey('lyrics_prefersync')) {
-        lyricsPrefersync.value = settings['lyrics_prefersync']! == 'true';
-      }
-      if (settings.containsKey('preferred_bitrate')) {
-        preferredBitrate.value = settings['preferred_bitrate']!;
-      }
-      if (settings.containsKey('listenbrainz_token')) {
-        listenbrainzToken.value = settings['listenbrainz_token']!;
-      }
-      if (settings.containsKey('included_recommendations')) {
-        includedRecommendations.value = settings['included_recommendations']!;
-      }
-      if (settings.containsKey('replay_gain_enabled')) {
-        replayGainEnabled.value = settings['replay_gain_enabled']! == 'true';
-      }
-      if (settings.containsKey('replay_gain_preamp')) {
-        replayGainPreamp.value =
-            double.tryParse(settings['replay_gain_preamp']!) ?? 0.0;
-      }
+      lyricsPrefersync.value =
+          _userSettingString('lyrics_prefersync', settings) == 'true';
+      preferredBitrate.value = _userSettingString(
+        'preferred_bitrate',
+        settings,
+      );
+      listenbrainzToken.value = _userSettingString(
+        'listenbrainz_token',
+        settings,
+      );
+      includedRecommendations.value = _userSettingString(
+        'included_recommendations',
+        settings,
+      );
+      replayGainEnabled.value =
+          _userSettingString('replay_gain_enabled', settings) == 'true';
+      replayGainPreamp.value =
+          double.tryParse(_userSettingString('replay_gain_preamp', settings)) ??
+          0.0;
     } catch (e) {
       // ignore
     }
