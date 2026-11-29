@@ -259,6 +259,11 @@ class SettingsManager {
     return out;
   }
 
+  /// The schema load, shared by every caller that needs the manifest.
+  static Future<void>? _schemaLoaded;
+
+  static Future<void> _ensureSchema() => _schemaLoaded ??= _loadSchema();
+
   /// Reads the manifest and folds its defaults into a nested document.
   static Future<void> _loadSchema() async {
     try {
@@ -443,7 +448,7 @@ class SettingsManager {
 
   static Future<void> init() async {
     _ioServiceInstance = IOServiceFactory.create();
-    await _loadSchema();
+    await _ensureSchema();
 
     if (kIsWeb) {
       // The web client keeps its device-only settings in the browser's
@@ -757,6 +762,7 @@ class SettingsManager {
     if (userId.isEmpty) {
       return;
     }
+    await _ensureSchema();
     try {
       final settings = await BridgeService.instance.getAllUserSettings(userId);
 
