@@ -352,9 +352,10 @@ impl AppContext {
 
     /// Merges `partial` into the current config and persists it.
     ///
-    /// Objects merge recursively, arrays replace wholesale, and `null` resets a
-    /// path to its schema default. An empty string for a secret path is
-    /// dropped, so a partial save can't wipe a stored credential.
+    /// Objects merge recursively, arrays replace wholesale (saved accounts keep
+    /// a stored API key when the incoming account omits or blanks it), and
+    /// `null` resets a path to its schema default. An empty string for a secret
+    /// path is dropped, so a partial save can't wipe a stored credential.
     pub async fn update_config(&self, partial: &serde_json::Value) -> Result<()> {
         let current = self.cfg().await.value.clone();
 
