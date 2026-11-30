@@ -29,6 +29,9 @@ async fn main() {
         context.clone(),
     ));
     spawn(utils::security::handle_login(context.clone()));
+    spawn(utils::security::handle_sign_in_stored_account(
+        context.clone(),
+    ));
 
     // Library handlers
     spawn(utils::library::handle_list_tracks(context.clone()));

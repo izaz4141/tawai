@@ -99,6 +99,38 @@ class RinfService {
 
   Future<
     ({
+      bool success,
+      String accessToken,
+      String csrfToken,
+      String userId,
+      String username,
+      String displayName,
+      String role,
+      String? error,
+    })
+  >
+  signInStoredAccount(String accountId) async {
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final stream = SignInStoredAccountResult.rustSignalStream.where(
+      (s) => s.message.id == id,
+    );
+    SignInStoredAccount(id: id, accountId: accountId).sendSignalToRust();
+    final signal = await stream.first;
+    final message = signal.message;
+    return (
+      success: message.success,
+      accessToken: message.accessToken,
+      csrfToken: message.csrfToken,
+      userId: message.userId,
+      username: message.username,
+      displayName: message.displayName,
+      role: message.role,
+      error: message.error,
+    );
+  }
+
+  Future<
+    ({
       bool found,
       String userId,
       String username,

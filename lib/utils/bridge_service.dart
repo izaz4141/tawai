@@ -69,6 +69,34 @@ class BridgeService {
   Future<
     ({
       bool success,
+      String accessToken,
+      String csrfToken,
+      String userId,
+      String username,
+      String displayName,
+      String role,
+      String? error,
+    })
+  >
+  signInStoredAccount(String accountId) async {
+    if (kIsWeb) {
+      return (
+        success: false,
+        accessToken: '',
+        csrfToken: '',
+        userId: '',
+        username: '',
+        displayName: '',
+        role: '',
+        error: 'Stored sign-in is not available in the browser',
+      );
+    }
+    return RinfService.instance.signInStoredAccount(accountId);
+  }
+
+  Future<
+    ({
+      bool success,
       String userId,
       String username,
       String displayName,

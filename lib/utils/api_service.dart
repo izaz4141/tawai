@@ -3290,6 +3290,11 @@ class APIService {
     _csrfToken = '';
   }
 
+  void applySession({required String accessToken, required String csrfToken}) {
+    _jwt = accessToken;
+    _csrfToken = csrfToken;
+  }
+
   Future<void> logout() async {
     if (kIsWeb) {
       try {

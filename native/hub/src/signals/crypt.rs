@@ -66,3 +66,22 @@ pub struct LoginResult {
     pub user_id: String,
     pub username: String,
 }
+
+#[derive(Deserialize, DartSignal)]
+pub struct SignInStoredAccount {
+    pub id: String,
+    pub account_id: String,
+}
+
+#[derive(Serialize, RustSignal)]
+pub struct SignInStoredAccountResult {
+    pub id: String,
+    pub success: bool,
+    pub access_token: String,
+    pub csrf_token: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub error: Option<String>,
+}

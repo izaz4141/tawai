@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 extern crate tawai_core as core;
-use crate::signals::crypt::{Login, LoginResult};
+use crate::signals::crypt::{Login, LoginResult, SignInStoredAccount, SignInStoredAccountResult};
 use core::db::account;
+use core::utils::config::get_path;
 use core::utils::security::validate_password;
 use rinf::{DartSignal, RustSignal};
+use serde::Deserialize;
 use tawai_core::app_context::AppContext;
 
 use crate::utils::master_key_or_log;
@@ -39,6 +41,157 @@ pub async fn handle_login(context: Arc<AppContext>) {
             success,
             user_id,
             username,
+        }
+        .send_signal_to_dart();
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    csrf_token: String,
+}
+
+struct StoredAccount {
+    api_key: String,
+    host: String,
+    port: u64,
+    username: String,
+    display_name: String,
+    role: String,
+}
+
+fn find_stored_account(
+    value: &serde_json::Value,
+    account_id: &str,
+) -> Result<StoredAccount, String> {
+    let account = get_path(value, "accounts.saved")
+        .and_then(|v| v.as_array())
+        .and_then(|accounts| {
+            accounts
+                .iter()
+                .find(|acc| acc.get("id").and_then(|v| v.as_str()) == Some(account_id))
+        })
+        .ok_or_else(|| "Saved account not found".to_string())?;
+
+    let api_key = account
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| "Saved account has no stored credential".to_string())?;
+
+    Ok(StoredAccount {
+        api_key: api_key.to_string(),
+        host: account
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        port: account.get("port").and_then(|v| v.as_u64()).unwrap_or(8181),
+        username: account
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        display_name: account
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        role: account
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_string(),
+    })
+}
+
+fn failure(id: String, account_id: String, error: String) -> SignInStoredAccountResult {
+    SignInStoredAccountResult {
+        id,
+        success: false,
+        access_token: String::new(),
+        csrf_token: String::new(),
+        user_id: account_id,
+        username: String::new(),
+        display_name: String::new(),
+        role: String::new(),
+        error: Some(error),
+    }
+}
+
+pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
+    let receiver = SignInStoredAccount::get_dart_signal_receiver();
+    while let Some(signal_pack) = receiver.recv().await {
+        let msg = signal_pack.message;
+
+        let account = match find_stored_account(&context.cfg().await.value, &msg.account_id) {
+            Ok(account) => account,
+            Err(error) => {
+                failure(msg.id, msg.account_id, error).send_signal_to_dart();
+                continue;
+            }
+        };
+
+        let base = if account.host.contains("://") {
+            account.host.clone()
+        } else {
+            format!("http://{}", account.host)
+        };
+        let url = format!("{base}:{}/api/tawai/auth/token", account.port);
+
+        let response = context
+            .client()
+            .post(url)
+            .header("X-API-Key", &account.api_key)
+            .send()
+            .await;
+
+        let tokens = match response {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<TokenResponse>().await {
+                    Ok(tokens) => tokens,
+                    Err(e) => {
+                        failure(
+                            msg.id,
+                            msg.account_id,
+                            format!("Invalid token response: {e}"),
+                        )
+                        .send_signal_to_dart();
+                        continue;
+                    }
+                }
+            }
+            Ok(response) => {
+                failure(
+                    msg.id,
+                    msg.account_id,
+                    format!("Token exchange failed: {}", response.status()),
+                )
+                .send_signal_to_dart();
+                continue;
+            }
+            Err(e) => {
+                failure(
+                    msg.id,
+                    msg.account_id,
+                    format!("Token exchange failed: {e}"),
+                )
+                .send_signal_to_dart();
+                continue;
+            }
+        };
+
+        SignInStoredAccountResult {
+            id: msg.id,
+            success: true,
+            access_token: tokens.access_token,
+            csrf_token: tokens.csrf_token,
+            user_id: msg.account_id,
+            username: account.username,
+            display_name: account.display_name,
+            role: account.role,
+            error: None,
         }
         .send_signal_to_dart();
     }

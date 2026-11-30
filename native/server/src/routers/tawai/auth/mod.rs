@@ -3,6 +3,7 @@ pub mod decrypt;
 pub mod encrypt;
 pub mod login;
 pub mod logout;
+pub mod token;
 pub mod verify_password;
 
 use crate::utils::security::check_api_key;
@@ -21,6 +22,7 @@ pub fn create_auth_router(state: SharedState) -> Router<SharedState> {
         .route("/decrypt", post(decrypt::handle_decrypt))
         .route("/encrypt", post(encrypt::handle_encrypt))
         .route("/logout", post(logout::handle_logout))
+        .route("/token", post(token::handle_token))
         .route(
             "/verify-password",
             post(verify_password::handle_verify_password),

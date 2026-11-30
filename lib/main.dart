@@ -229,8 +229,11 @@ Future<void> _resolveCurrentUser() async {
         role: account.role,
       );
       SettingsManager.currentUserId.value = account.id;
-      if (!SettingsManager.requireLogin.value && account.apiKey.isNotEmpty) {
-        SettingsManager.isLoggedIn.value = true;
+      if (!SettingsManager.requireLogin.value) {
+        final signedIn = await SettingsManager.signInStoredAccount(account);
+        if (!signedIn && account.apiKey.isNotEmpty) {
+          SettingsManager.isLoggedIn.value = true;
+        }
       }
       await SettingsManager.loadFromBackend();
       await SettingsManager.attachAutoSave();

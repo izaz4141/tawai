@@ -992,6 +992,27 @@ class SettingsManager {
         .toList();
   }
 
+  /// Exchanges the credential Rust retains for [account] into a session,
+  /// keeping the API key out of Dart. Returns whether sign-in succeeded.
+  static Future<bool> signInStoredAccount(Account account) async {
+    if (account.id.isEmpty) return false;
+    final result = await BridgeService.instance.signInStoredAccount(account.id);
+    if (!result.success || result.accessToken.isEmpty) return false;
+    APIService.instance.applySession(
+      accessToken: result.accessToken,
+      csrfToken: result.csrfToken,
+    );
+    currentUser.value = User(
+      id: result.userId,
+      username: result.username,
+      displayName: result.displayName,
+      role: result.role,
+    );
+    currentUserId.value = result.userId;
+    isLoggedIn.value = true;
+    return true;
+  }
+
   static Future<void> switchAccount(Account account) async {
     await detachAutoSave();
     isLoggedIn.value = false;
@@ -1027,16 +1048,19 @@ class SettingsManager {
 
     APIService.isOnline.value = false;
     APIService.serverVersion.value = null;
-    if (!requireLogin.value && account.apiKey.isNotEmpty) {
-      currentUser.value = User(
-        id: account.id,
-        username: account.username,
-        displayName: account.displayName,
-        apiKey: account.apiKey,
-        role: account.role,
-      );
-      currentUserId.value = account.id;
-      isLoggedIn.value = true;
+    if (!requireLogin.value) {
+      final signedIn = await signInStoredAccount(account);
+      if (!signedIn && account.apiKey.isNotEmpty) {
+        currentUser.value = User(
+          id: account.id,
+          username: account.username,
+          displayName: account.displayName,
+          apiKey: account.apiKey,
+          role: account.role,
+        );
+        currentUserId.value = account.id;
+        isLoggedIn.value = true;
+      }
     }
     await saveCurrentUser(account.id);
     await loadFromBackend();

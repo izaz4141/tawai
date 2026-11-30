@@ -463,7 +463,7 @@ fn merge_saved_accounts(current: &[Value], incoming: &[Value]) -> Vec<Value> {
     incoming
         .iter()
         .map(|account| {
-            let Some(prior) = current.iter().find(|prior| same_account(prior, account)) else {
+            let Some(prior) = retained_account(current, account) else {
                 return account.clone();
             };
             let incoming_key = account.get("api_key").and_then(Value::as_str).unwrap_or("");
@@ -483,16 +483,41 @@ fn merge_saved_accounts(current: &[Value], incoming: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn same_account(a: &Value, b: &Value) -> bool {
-    match (
-        a.get("id").and_then(Value::as_str),
-        b.get("id").and_then(Value::as_str),
-    ) {
-        (Some(a_id), Some(b_id)) if !a_id.is_empty() && !b_id.is_empty() => a_id == b_id,
-        _ => {
-            a.get("host").and_then(Value::as_str) == b.get("host").and_then(Value::as_str)
-                && a.get("port") == b.get("port")
-        }
+/// Finds the single stored account that `account` refers to, or `None` when the
+/// identity is missing or ambiguous.
+fn retained_account<'a>(current: &'a [Value], account: &Value) -> Option<&'a Value> {
+    if let Some(id) = account
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return unique_match(current, |prior| {
+            prior.get("id").and_then(Value::as_str) == Some(id)
+        });
+    }
+
+    let host = account.get("host").and_then(Value::as_str);
+    let port = account.get("port");
+    let username = account.get("username").and_then(Value::as_str);
+    unique_match(current, |prior| {
+        prior
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .is_none()
+            && prior.get("host").and_then(Value::as_str) == host
+            && prior.get("port") == port
+            && prior.get("username").and_then(Value::as_str) == username
+    })
+}
+
+fn unique_match<'a>(current: &'a [Value], predicate: impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    let mut matches = current.iter().filter(|prior| predicate(prior));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
     }
 }
 
@@ -777,7 +802,7 @@ pub async fn load_config(path: String, key: Option<&KeyBytes>) -> Result<Arc<App
 
     let config_metadata = tokio::fs::metadata(&config_path).await?;
     let config_modified = config_metadata.modified()?;
-    let config_mtime = config_modified.duration_since(UNIX_EPOCH)?.as_secs();
+    let config_mtime = config_modified.duration_since(UNIX_EPOCH)?.as_nanos();
     Ok(Arc::new(AppConfig {
         value: config_val,
         path: config_path,
@@ -799,7 +824,7 @@ pub async fn load_default_config(path: String) -> Result<Arc<AppConfig>> {
 
     let config_metadata = tokio::fs::metadata(&config_path).await?;
     let config_modified = config_metadata.modified()?;
-    let config_mtime = config_modified.duration_since(UNIX_EPOCH)?.as_secs();
+    let config_mtime = config_modified.duration_since(UNIX_EPOCH)?.as_nanos();
     Ok(Arc::new(AppConfig {
         value: effective,
         path: config_path,
@@ -808,17 +833,17 @@ pub async fn load_default_config(path: String) -> Result<Arc<AppConfig>> {
     }))
 }
 
-/// Returns `path`'s modification time in seconds since the Unix epoch, or
+/// Returns `path`'s modification time in nanoseconds since the Unix epoch, or
 /// `None` when the file is missing or its mtime cannot be read.
-pub async fn config_file_mtime(path: &Path) -> Option<u64> {
+pub async fn config_file_mtime(path: &Path) -> Option<u128> {
     let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_nanos())
 }
 
 /// An in-memory default document that must never be written back over the file
 /// it was derived from. `mtime` records the rejected file's modification time
 /// so reloads are skipped until that file changes.
-pub fn readonly_default_config(path: String, mtime: u64) -> Arc<AppConfig> {
+pub fn readonly_default_config(path: String, mtime: u128) -> Arc<AppConfig> {
     Arc::new(AppConfig {
         value: default_settings(),
         path: PathBuf::from(path),
@@ -849,7 +874,7 @@ pub fn is_local_host(host: &str) -> bool {
 pub struct AppConfig {
     pub value: Value,
     pub path: PathBuf,
-    pub mtime: u64,
+    pub mtime: u128,
     /// False when the document could not be read and an in-memory default is
     /// standing in for it. Such a config must never be persisted.
     pub writable: bool,
@@ -1210,6 +1235,99 @@ default = false
     }
 
     #[test]
+    fn merging_saved_accounts_separates_empty_ids_by_username() {
+        let defaults = default_settings();
+        let mut current = default_settings();
+        set_path(
+            &mut current,
+            "accounts.saved",
+            serde_json::json!([
+                {
+                    "id": "",
+                    "host": "10.0.0.5",
+                    "port": 8181,
+                    "username": "alice",
+                    "api_key": "alice-secret"
+                },
+                {
+                    "id": "",
+                    "host": "10.0.0.5",
+                    "port": 8181,
+                    "username": "bob",
+                    "api_key": "bob-secret"
+                }
+            ]),
+        );
+        let incoming = serde_json::json!({
+            "accounts": {
+                "saved": [
+                    {
+                        "id": "",
+                        "host": "10.0.0.5",
+                        "port": 8181,
+                        "username": "bob",
+                        "api_key": ""
+                    }
+                ]
+            }
+        });
+
+        let merged = merge_into(&current, &incoming, &defaults);
+        let accounts = get_path(&merged, "accounts.saved")
+            .and_then(|v| v.as_array())
+            .expect("accounts");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["username"], "bob");
+        assert_eq!(accounts[0]["api_key"], "bob-secret");
+    }
+
+    #[test]
+    fn merging_saved_accounts_rejects_ambiguous_empty_id_matches() {
+        let defaults = default_settings();
+        let mut current = default_settings();
+        set_path(
+            &mut current,
+            "accounts.saved",
+            serde_json::json!([
+                {
+                    "id": "",
+                    "host": "10.0.0.5",
+                    "port": 8181,
+                    "username": "alice",
+                    "api_key": "first"
+                },
+                {
+                    "id": "",
+                    "host": "10.0.0.5",
+                    "port": 8181,
+                    "username": "alice",
+                    "api_key": "second"
+                }
+            ]),
+        );
+        let incoming = serde_json::json!({
+            "accounts": {
+                "saved": [
+                    {
+                        "id": "",
+                        "host": "10.0.0.5",
+                        "port": 8181,
+                        "username": "alice",
+                        "api_key": ""
+                    }
+                ]
+            }
+        });
+
+        let merged = merge_into(&current, &incoming, &defaults);
+        let accounts = get_path(&merged, "accounts.saved")
+            .and_then(|v| v.as_array())
+            .expect("accounts");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["api_key"], "");
+    }
+
+    #[test]
     fn absent_schema_version_is_allowed() {
         assert!(validate_schema_version(&serde_json::json!({})).is_ok());
         assert!(validate_schema_version(&serde_json::json!({"server": {"port": 8181}})).is_ok());
@@ -1524,6 +1642,52 @@ default = false
             original
         );
         assert!(!context.cfg().await.writable);
+    }
+
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open config");
+        file.set_modified(time).expect("set mtime");
+    }
+
+    #[tokio::test]
+    async fn cfg_reloads_a_repair_written_in_the_same_second() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+
+        let context = crate::app_context::AppContext::new(reqwest::Client::new());
+        context
+            .set_master_key(
+                crate::utils::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("key"),
+            )
+            .expect("install key");
+        context
+            .init_config(path.to_string_lossy().into_owned())
+            .await
+            .expect("init config");
+        assert!(context.cfg().await.writable);
+
+        let base = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        std::fs::write(&path, "[[[not toml").expect("malformed write");
+        set_mtime(&path, base + std::time::Duration::from_millis(100));
+        assert!(!context.cfg().await.writable);
+
+        std::fs::write(
+            &path,
+            "schema_version = 1\n\n[downloads]\nquality = \"lossless\"\n",
+        )
+        .expect("repair");
+        set_mtime(&path, base + std::time::Duration::from_millis(900));
+
+        let reloaded = context.cfg().await;
+        assert!(reloaded.writable);
+        assert_eq!(
+            get_path(&reloaded.value, "downloads.quality").and_then(|v| v.as_str()),
+            Some("lossless")
+        );
     }
 
     #[tokio::test]
