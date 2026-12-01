@@ -143,6 +143,30 @@ class APIService {
     return response;
   }
 
+  /// Posts to an authentication endpoint with a deadline that also aborts the
+  /// underlying request, so a response arriving after the wait cannot apply
+  /// session cookies on the web.
+  Future<http.Response> _abortablePost(Uri url, Map<String, String> headers) {
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
+      'POST',
+      url,
+      abortTrigger: abort.future,
+    )..headers.addAll(headers);
+    return _readResponse(request).timeout(
+      _authRequestTimeout,
+      onTimeout: () {
+        if (!abort.isCompleted) abort.complete();
+        throw TimeoutException('POST $url timed out');
+      },
+    );
+  }
+
+  Future<http.Response> _readResponse(http.BaseRequest request) async {
+    final streamed = await request.send();
+    return http.Response.fromStream(streamed);
+  }
+
   Future<bool> _refreshAccessToken() {
     return _refreshing ??= _performRefresh()
         .catchError((Object e) {
@@ -172,9 +196,9 @@ class APIService {
         }
       }
       try {
-        final response = await http.post(
+        final response = await _abortablePost(
           Uri.parse('$baseUrl/api/tawai/auth/refresh'),
-          headers: headers,
+          headers,
         );
         if (response.statusCode == 200) {
           if (generation != _sessionGeneration) return false;
@@ -199,10 +223,14 @@ class APIService {
     if (!kIsWeb) {
       final account = SettingsManager.currentAccount;
       if (account != null) {
-        final outcome = await SettingsManager.signInStoredAccount(
-          account,
-          epoch: SettingsManager.sessionEpoch,
-        );
+        final outcome =
+            await SettingsManager.signInStoredAccount(
+              account,
+              epoch: SettingsManager.sessionEpoch,
+            ).timeout(
+              _authRequestTimeout,
+              onTimeout: () => StoredSignInOutcome.failed,
+            );
         if (outcome == StoredSignInOutcome.success) return true;
         if (outcome == StoredSignInOutcome.superseded) return false;
         if (outcome == StoredSignInOutcome.rejected) unauthorized = true;
@@ -390,9 +418,9 @@ class APIService {
         }
       }
 
-      final response = await _post(
+      final response = await _abortablePost(
         Uri.parse('$baseUrl/api/tawai/auth/login'),
-        headers: requestHeaders,
+        requestHeaders,
       );
 
       if (!SettingsManager.isCurrentSession(transition)) return false;
@@ -3610,8 +3638,15 @@ class APIService {
     // Let any response still in flight apply its cookies before the logout
     // request clears them, otherwise the browser can keep a session we just
     // declared logged out.
-    await pendingLogin;
-    await pendingRefresh;
+    final pending = <Future<bool>>[
+      if (pendingLogin != null)
+        pendingLogin.timeout(_authRequestTimeout, onTimeout: () => false),
+      if (pendingRefresh != null)
+        pendingRefresh.timeout(_authRequestTimeout, onTimeout: () => false),
+    ];
+    if (pending.isNotEmpty) {
+      await Future.wait(pending).catchError((Object _) => const <bool>[]);
+    }
     if (!SettingsManager.isCurrentSession(epoch)) return;
     final revoked = await revokeSession();
     if (!SettingsManager.isCurrentSession(epoch)) return;
