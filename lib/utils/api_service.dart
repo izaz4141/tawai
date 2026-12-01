@@ -471,7 +471,6 @@ class APIService {
             id: user.id,
             username: user.username,
             displayName: user.displayName,
-            passwordHash: user.passwordHash,
             apiKey: newKey,
             role: user.role,
             createdAt: user.createdAt,

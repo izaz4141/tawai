@@ -18,6 +18,8 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    #[serde(skip_serializing)]
+    #[schema(ignore)]
     pub password_hash: String,
     pub api_key: String,
     pub role: String,

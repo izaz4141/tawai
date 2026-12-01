@@ -2,7 +2,6 @@ class User {
   final String id;
   final String username;
   final String displayName;
-  final String passwordHash;
   final String apiKey;
   final String role;
   final String createdAt;
@@ -12,7 +11,6 @@ class User {
     required this.id,
     required this.username,
     this.displayName = '',
-    this.passwordHash = '',
     this.apiKey = '',
     this.role = 'user',
     String? createdAt,
@@ -25,7 +23,6 @@ class User {
       id: json['id'] ?? '',
       username: json['username'] ?? '',
       displayName: json['display_name'] ?? '',
-      passwordHash: json['password_hash'] ?? '',
       apiKey: json['api_key'] ?? '',
       role: json['role'] ?? 'user',
       createdAt: json['created_at'],
@@ -38,7 +35,6 @@ class User {
       'id': id,
       'username': username,
       'display_name': displayName,
-      'password_hash': passwordHash,
       'api_key': apiKey,
       'role': role,
       'created_at': createdAt,
