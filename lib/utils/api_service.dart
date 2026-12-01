@@ -35,7 +35,12 @@ class APIService {
   DateTime? _refreshExpiresAt;
   Timer? _refreshTimer;
   Future<bool>? _refreshing;
+  Future<bool>? _loggingIn;
   int _sessionGeneration = 0;
+
+  /// Mirrors the timeout the hub uses for its API-key token exchange: auth
+  /// calls must fail fast instead of stalling a logout or an account switch.
+  static const Duration _authRequestTimeout = Duration(seconds: 10);
 
   bool get isAuthenticated => _jwt.isNotEmpty;
 
@@ -351,6 +356,19 @@ class APIService {
   }
 
   Future<bool> login({
+    required String username,
+    required String password,
+  }) async {
+    final pending = _login(username: username, password: password);
+    _loggingIn = pending;
+    try {
+      return await pending;
+    } finally {
+      if (identical(_loggingIn, pending)) _loggingIn = null;
+    }
+  }
+
+  Future<bool> _login({
     required String username,
     required String password,
   }) async {
@@ -3518,11 +3536,13 @@ class APIService {
     _refreshing = null;
   }
 
-  void clearAuth() {
+  void clearAuth({bool keepRefreshToken = false}) {
     _sessionGeneration++;
     _jwt = '';
     _csrfToken = '';
-    _refreshToken = '';
+    if (!keepRefreshToken) {
+      _refreshToken = '';
+    }
     _accessExpiresAt = null;
     _refreshExpiresAt = null;
     _refreshTimer?.cancel();
@@ -3553,31 +3573,49 @@ class APIService {
     _scheduleRefresh();
   }
 
-  /// Revokes the refresh token backing the current session, if there is one.
-  /// Native sign-in exchanges the stored API key for a session that carries
-  /// its own refresh token, so both platforms use the same revocation path.
-  Future<void> revokeSession() async {
+  /// Revokes the refresh token backing the current session. Returns whether
+  /// the server confirmed the revocation so callers can keep the token for a
+  /// later retry instead of discarding the only copy of it.
+  Future<bool> revokeSession() async {
     final token = _refreshToken;
-    if (token.isEmpty && !kIsWeb) return;
+    if (token.isEmpty && !kIsWeb) return true;
     try {
       final headers = _authHeaders();
-      if (token.isNotEmpty) {
+      // On the web the cookie is the authoritative copy, and a login that
+      // completed during logout may already have replaced it.
+      if (!kIsWeb && token.isNotEmpty) {
         headers['X-Refresh-Token'] = token;
       }
-      await http.post(
-        Uri.parse('$baseUrl/api/tawai/auth/logout'),
-        headers: headers,
+      final response = await http
+          .post(Uri.parse('$baseUrl/api/tawai/auth/logout'), headers: headers)
+          .timeout(_authRequestTimeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return true;
+      }
+      log(
+        'Logout failed with HTTP ${response.statusCode}',
+        level: LogLevel.error,
       );
     } catch (e) {
       log('Logout request failed: $e', level: LogLevel.error);
     }
+    return false;
   }
 
   Future<void> logout() async {
+    final pendingLogin = _loggingIn;
+    final pendingRefresh = _refreshing;
     invalidateSession();
-    SettingsManager.beginSessionTransition();
-    await revokeSession();
-    clearAuth();
+    final epoch = SettingsManager.beginSessionTransition();
+    // Let any response still in flight apply its cookies before the logout
+    // request clears them, otherwise the browser can keep a session we just
+    // declared logged out.
+    await pendingLogin;
+    await pendingRefresh;
+    if (!SettingsManager.isCurrentSession(epoch)) return;
+    final revoked = await revokeSession();
+    if (!SettingsManager.isCurrentSession(epoch)) return;
+    clearAuth(keepRefreshToken: !revoked);
   }
 
   void dispose() {

@@ -1066,6 +1066,7 @@ class SettingsManager {
     await APIService.instance.revokeSession();
     if (!isCurrentSession(epoch)) return;
     APIService.instance.clearAuth();
+    currentUser.value = null;
     serverHost.value = account.host;
     serverPort.value = account.port;
 
