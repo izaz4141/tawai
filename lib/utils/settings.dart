@@ -35,10 +35,23 @@ class _SettingBinding {
   static dynamic _identity(dynamic value) => value;
 }
 
+/// Result of exchanging a stored credential for a session.
+enum StoredSignInOutcome { success, failed, superseded }
+
 class SettingsManager {
   /// The settings manifest. It is the single source of truth for the shape,
   /// defaults, scope and capabilities of the global settings document.
   static const String schemaAsset = 'assets/docs/settings_schema.toml';
+
+  static int _sessionEpoch = 0;
+
+  /// Starts a session transition, returning its identity. Every later sign-in
+  /// completion compares against this value and drops itself when superseded.
+  static int beginSessionTransition() => ++_sessionEpoch;
+
+  static bool isCurrentSession(int epoch) => epoch == _sessionEpoch;
+
+  static int get sessionEpoch => _sessionEpoch;
 
   static IOService? _ioServiceInstance;
 
@@ -994,13 +1007,26 @@ class SettingsManager {
 
   /// Exchanges the credential Rust retains for [account] into a session,
   /// keeping the API key out of Dart. Returns whether sign-in succeeded.
-  static Future<bool> signInStoredAccount(Account account) async {
-    if (account.id.isEmpty) return false;
+  ///
+  /// When [epoch] belongs to an older session transition the result is
+  /// discarded before any session or user state is written.
+  static Future<StoredSignInOutcome> signInStoredAccount(
+    Account account, {
+    int? epoch,
+  }) async {
+    if (account.id.isEmpty) return StoredSignInOutcome.failed;
+    final transition = epoch ?? beginSessionTransition();
     final result = await BridgeService.instance.signInStoredAccount(account.id);
-    if (!result.success || result.accessToken.isEmpty) return false;
+    if (!isCurrentSession(transition)) return StoredSignInOutcome.superseded;
+    if (!result.success || result.accessToken.isEmpty) {
+      return StoredSignInOutcome.failed;
+    }
     APIService.instance.applySession(
       accessToken: result.accessToken,
       csrfToken: result.csrfToken,
+      refreshToken: result.refreshToken,
+      expiresIn: result.expiresIn,
+      refreshExpiresIn: result.refreshExpiresIn,
     );
     currentUser.value = User(
       id: result.userId,
@@ -1010,11 +1036,24 @@ class SettingsManager {
     );
     currentUserId.value = result.userId;
     isLoggedIn.value = true;
-    return true;
+    return StoredSignInOutcome.success;
+  }
+
+  /// The saved account backing [currentUserId], if any.
+  static Account? get currentAccount {
+    final id = currentUserId.value;
+    if (id == null || id.isEmpty) return null;
+    for (final account in accounts.value) {
+      if (account.id == id) return account;
+    }
+    return null;
   }
 
   static Future<void> switchAccount(Account account) async {
+    final epoch = beginSessionTransition();
+    APIService.instance.invalidateSession();
     await detachAutoSave();
+    if (!isCurrentSession(epoch)) return;
     isLoggedIn.value = false;
     APIService.instance.clearAuth();
     serverHost.value = account.host;
@@ -1024,6 +1063,7 @@ class SettingsManager {
       final user = await RinfService.instance.getUserByUsername(
         account.username,
       );
+      if (!isCurrentSession(epoch)) return;
       if (user.found) {
         currentUser.value = User(
           id: user.userId,
@@ -1035,8 +1075,11 @@ class SettingsManager {
       }
 
       await reloadConfig();
+      if (!isCurrentSession(epoch)) return;
       await saveAll();
+      if (!isCurrentSession(epoch)) return;
       await loadAllUserSettings();
+      if (!isCurrentSession(epoch)) return;
 
       APIService.isOnline.value = false;
       APIService.serverVersion.value = null;
@@ -1049,8 +1092,9 @@ class SettingsManager {
     APIService.isOnline.value = false;
     APIService.serverVersion.value = null;
     if (!requireLogin.value) {
-      final signedIn = await signInStoredAccount(account);
-      if (!signedIn && account.apiKey.isNotEmpty) {
+      final outcome = await signInStoredAccount(account, epoch: epoch);
+      if (outcome == StoredSignInOutcome.superseded) return;
+      if (outcome == StoredSignInOutcome.failed && account.apiKey.isNotEmpty) {
         currentUser.value = User(
           id: account.id,
           username: account.username,
@@ -1062,8 +1106,11 @@ class SettingsManager {
         isLoggedIn.value = true;
       }
     }
+    if (!isCurrentSession(epoch)) return;
     await saveCurrentUser(account.id);
+    if (!isCurrentSession(epoch)) return;
     await loadFromBackend();
+    if (!isCurrentSession(epoch)) return;
     SystemService().refreshVersions();
     await attachAutoSave();
     APIService.instance.restartPolling();

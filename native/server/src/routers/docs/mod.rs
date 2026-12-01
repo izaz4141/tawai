@@ -21,6 +21,8 @@ use security::SecurityModifier;
         tawai::tools::lyrics::handle_write_track_lyrics,
         tawai::tools::duplicates::handle_find_duplicates,
         tawai::auth::login::handle_login,
+        tawai::auth::refresh::handle_refresh,
+        tawai::auth::logout::handle_logout,
         tawai::auth::api::handle_generate_api,
         tawai::account::create::handle_create_account,
         tawai::account::update::handle_update_account,

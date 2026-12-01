@@ -209,6 +209,7 @@ Future<void> _ensureFileAssociationRegistered() async {
 }
 
 Future<void> _resolveCurrentUser() async {
+  final epoch = SettingsManager.beginSessionTransition();
   final savedId = SettingsManager.currentUserId.value;
   if (savedId != null && savedId.isNotEmpty) {
     Account? account;
@@ -230,12 +231,19 @@ Future<void> _resolveCurrentUser() async {
       );
       SettingsManager.currentUserId.value = account.id;
       if (!SettingsManager.requireLogin.value) {
-        final signedIn = await SettingsManager.signInStoredAccount(account);
-        if (!signedIn && account.apiKey.isNotEmpty) {
+        final outcome = await SettingsManager.signInStoredAccount(
+          account,
+          epoch: epoch,
+        );
+        if (!SettingsManager.isCurrentSession(epoch)) return;
+        if (outcome == StoredSignInOutcome.failed &&
+            account.apiKey.isNotEmpty) {
           SettingsManager.isLoggedIn.value = true;
         }
       }
+      if (!SettingsManager.isCurrentSession(epoch)) return;
       await SettingsManager.loadFromBackend();
+      if (!SettingsManager.isCurrentSession(epoch)) return;
       await SettingsManager.attachAutoSave();
       APIService.instance.restartPolling();
       return;

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 extern crate tawai_core as core;
 use crate::signals::crypt::{Login, LoginResult, SignInStoredAccount, SignInStoredAccountResult};
@@ -50,6 +51,24 @@ pub async fn handle_login(context: Arc<AppContext>) {
 struct TokenResponse {
     access_token: String,
     csrf_token: String,
+    #[serde(default)]
+    expires_in: u64,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    refresh_expires_in: u64,
+}
+
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn token_url(host: &str, port: u64) -> String {
+    let host = host.trim_end_matches('/');
+    let base = if host.contains("://") {
+        host.to_string()
+    } else {
+        format!("http://{host}")
+    };
+    format!("{base}:{port}/api/tawai/auth/token")
 }
 
 struct StoredAccount {
@@ -112,6 +131,9 @@ fn failure(id: String, account_id: String, error: String) -> SignInStoredAccount
         success: false,
         access_token: String::new(),
         csrf_token: String::new(),
+        expires_in: 0,
+        refresh_token: String::new(),
+        refresh_expires_in: 0,
         user_id: account_id,
         username: String::new(),
         display_name: String::new(),
@@ -133,17 +155,13 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
             }
         };
 
-        let base = if account.host.contains("://") {
-            account.host.clone()
-        } else {
-            format!("http://{}", account.host)
-        };
-        let url = format!("{base}:{}/api/tawai/auth/token", account.port);
+        let url = token_url(&account.host, account.port);
 
         let response = context
             .client()
             .post(url)
             .header("X-API-Key", &account.api_key)
+            .timeout(TOKEN_REQUEST_TIMEOUT)
             .send()
             .await;
 
@@ -187,6 +205,9 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
             success: true,
             access_token: tokens.access_token,
             csrf_token: tokens.csrf_token,
+            expires_in: tokens.expires_in,
+            refresh_token: tokens.refresh_token,
+            refresh_expires_in: tokens.refresh_expires_in,
             user_id: msg.account_id,
             username: account.username,
             display_name: account.display_name,
@@ -194,5 +215,38 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
             error: None,
         }
         .send_signal_to_dart();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_url;
+
+    #[test]
+    fn token_url_adds_scheme_and_port_to_bare_host() {
+        assert_eq!(
+            token_url("127.0.0.1", 8181),
+            "http://127.0.0.1:8181/api/tawai/auth/token"
+        );
+    }
+
+    #[test]
+    fn token_url_keeps_existing_scheme() {
+        assert_eq!(
+            token_url("https://example.com", 443),
+            "https://example.com:443/api/tawai/auth/token"
+        );
+    }
+
+    #[test]
+    fn token_url_trims_trailing_slashes_before_port() {
+        assert_eq!(
+            token_url("https://example.com/", 8181),
+            "https://example.com:8181/api/tawai/auth/token"
+        );
+        assert_eq!(
+            token_url("127.0.0.1///", 8181),
+            "http://127.0.0.1:8181/api/tawai/auth/token"
+        );
     }
 }
