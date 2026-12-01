@@ -51,16 +51,20 @@ pub async fn create_user(
     }
 }
 
-pub async fn change_password(
+pub async fn change_password_and_revoke_refresh_tokens(
     pool: &DatabasePool,
     user_id: &str,
     new_password: &str,
 ) -> anyhow::Result<()> {
     let new_hash = security::hash_password(new_password)?;
     match pool {
-        DatabasePool::Sqlite(p) => super::account_sq::change_password(p, user_id, &new_hash).await,
+        DatabasePool::Sqlite(p) => {
+            super::account_sq::change_password_and_revoke_refresh_tokens(p, user_id, &new_hash)
+                .await
+        }
         DatabasePool::Postgres(p) => {
-            super::account_pg::change_password(p, user_id, &new_hash).await
+            super::account_pg::change_password_and_revoke_refresh_tokens(p, user_id, &new_hash)
+                .await
         }
     }
 }

@@ -177,14 +177,6 @@ pub async fn handle_login(
         .into_response();
     }
 
-    if let Some(existing) = jar.get("tawai_refresh") {
-        if let Err(e) = revoke_refresh_token(&state, existing.value()).await {
-            logger::warn(&format!(
-                "[Login] Failed revoking previous refresh token: {e}"
-            ));
-        }
-    }
-
     let session = match create_session_response(&state, &user.id).await {
         Ok(res) => res,
         Err(e) => {
@@ -195,6 +187,17 @@ pub async fn handle_login(
             return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
         }
     };
+
+    // Only invalidate the previous credential once its replacement exists, so
+    // a failed session creation leaves the caller logged in.
+    if let Some(existing) = jar.get("tawai_refresh") {
+        if let Err(e) = revoke_refresh_token(&state, existing.value()).await {
+            logger::warn(&format!(
+                "[Login] Failed revoking previous refresh token: {e}"
+            ));
+        }
+    }
+
     let jar = build_session_cookies(jar, &session);
 
     (

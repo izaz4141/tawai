@@ -1,14 +1,24 @@
-use crate::utils::security::create_session_response;
+use crate::utils::security::{SessionResponse, create_session_response};
 use crate::utils::server::SharedState;
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
-/// Issues a session for a caller already authenticated by its API key, so a
-/// client that holds the key outside the app can obtain short-lived tokens
-/// without the key ever being sent to the UI layer. The refresh token lets the
-/// client renew the session for up to two weeks.
+/// Issues a session for a caller already authenticated by its API key. The key
+/// is exchanged once, so it never has to be sent on every request; the
+/// returned refresh token renews the session and can be revoked server-side.
+#[utoipa::path(
+    post,
+    path = "/api/tawai/auth/token",
+    tags = ["tawai.auth"],
+    security(("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Session issued", body = SessionResponse),
+        (status = 401, description = "Missing or invalid API key"),
+        (status = 500, description = "Failed to issue the session")
+    )
+)]
 pub async fn handle_token(
     State(state): State<SharedState>,
     Extension(user_id): Extension<String>,

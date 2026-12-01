@@ -36,7 +36,11 @@ class _SettingBinding {
 }
 
 /// Result of exchanging a stored credential for a session.
-enum StoredSignInOutcome { success, failed, superseded }
+///
+/// [failed] is a transient condition (timeout, transport error, 5xx) where the
+/// credential may still be usable; [rejected] means the credential itself was
+/// refused and the session has to be dropped.
+enum StoredSignInOutcome { success, failed, rejected, superseded }
 
 class SettingsManager {
   /// The settings manifest. It is the single source of truth for the shape,
@@ -916,13 +920,16 @@ class SettingsManager {
 
   static Future<void> loadFromBackend() async {
     if (!PlatformService().isRemote) return;
+    final epoch = sessionEpoch;
     // Write the pending changes first, so the reload reflects them.
     await flushPendingSaves();
+    if (!isCurrentSession(epoch)) return;
     // Drop the snapshot of whichever server we talked to before.
     _backendGlobals.clear();
     _backendLoaded = false;
     _readOnly = false;
     final data = await APIService.instance.getSettings();
+    if (!isCurrentSession(epoch)) return;
     if (data != null) {
       _applyingBackend = true;
       try {
@@ -931,6 +938,7 @@ class SettingsManager {
         _applyingBackend = false;
       }
       if (!_readOnly) {
+        if (!isCurrentSession(epoch)) return;
         _backendGlobals.addAll(_globalSnapshot());
         _backendLoaded = true;
       }
@@ -1017,7 +1025,9 @@ class SettingsManager {
     final result = await BridgeService.instance.signInStoredAccount(account.id);
     if (!isCurrentSession(transition)) return StoredSignInOutcome.superseded;
     if (!result.success || result.accessToken.isEmpty) {
-      return StoredSignInOutcome.failed;
+      return result.unauthorized
+          ? StoredSignInOutcome.rejected
+          : StoredSignInOutcome.failed;
     }
     APIService.instance.applySession(
       accessToken: result.accessToken,
@@ -1053,6 +1063,8 @@ class SettingsManager {
     await detachAutoSave();
     if (!isCurrentSession(epoch)) return;
     isLoggedIn.value = false;
+    await APIService.instance.revokeSession();
+    if (!isCurrentSession(epoch)) return;
     APIService.instance.clearAuth();
     serverHost.value = account.host;
     serverPort.value = account.port;

@@ -69,6 +69,7 @@ class BridgeService {
   Future<
     ({
       bool success,
+      bool unauthorized,
       String accessToken,
       String csrfToken,
       int expiresIn,
@@ -85,6 +86,7 @@ class BridgeService {
     if (kIsWeb) {
       return (
         success: false,
+        unauthorized: false,
         accessToken: '',
         csrfToken: '',
         expiresIn: 0,

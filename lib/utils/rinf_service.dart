@@ -100,6 +100,7 @@ class RinfService {
   Future<
     ({
       bool success,
+      bool unauthorized,
       String accessToken,
       String csrfToken,
       int expiresIn,
@@ -122,6 +123,7 @@ class RinfService {
     final message = signal.message;
     return (
       success: message.success,
+      unauthorized: message.unauthorized,
       accessToken: message.accessToken,
       csrfToken: message.csrfToken,
       expiresIn: message.expiresIn.toInt(),

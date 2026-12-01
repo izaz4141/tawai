@@ -41,7 +41,8 @@ fn remove_session_cookies(jar: CookieJar) -> CookieJar {
     path = "/api/tawai/auth/logout",
     tags = ["tawai.auth"],
     responses(
-        (status = 200, description = "Logged out, refresh token revoked, cookies cleared")
+        (status = 200, description = "Logged out, refresh token revoked, cookies cleared"),
+        (status = 500, description = "Refresh token could not be revoked; cookies left intact so the client can retry")
     )
 )]
 pub async fn handle_logout(
@@ -60,7 +61,8 @@ pub async fn handle_logout(
 
     if let Some(token) = token {
         if let Err(e) = revoke_refresh_token(&state, &token).await {
-            tawai_core::utils::logger::warn(&format!("Failed to revoke refresh token: {e}"));
+            tawai_core::utils::logger::error(&format!("Failed to revoke refresh token: {e}"));
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
 

@@ -77,6 +77,7 @@ pub struct SignInStoredAccount {
 pub struct SignInStoredAccountResult {
     pub id: String,
     pub success: bool,
+    pub unauthorized: bool,
     pub access_token: String,
     pub csrf_token: String,
     pub expires_in: u64,

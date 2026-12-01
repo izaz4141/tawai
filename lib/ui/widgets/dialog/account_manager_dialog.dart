@@ -38,9 +38,7 @@ class AccountManagerDialog extends StatelessWidget {
                         ),
                         onTap: () async {
                           SettingsManager.isLoggedIn.value = false;
-                          if (kIsWeb) {
-                            await APIService.instance.logout();
-                          }
+                          await APIService.instance.logout();
                           if (!context.mounted) return;
                           Navigator.pop(context);
                         },

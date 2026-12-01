@@ -47,13 +47,6 @@ pub async fn delete(pool: &DatabasePool, token_hash: &str) -> Result<()> {
     }
 }
 
-pub async fn delete_for_user(pool: &DatabasePool, user_id: &str) -> Result<()> {
-    match pool {
-        DatabasePool::Sqlite(p) => refresh_token_sq::delete_for_user(p, user_id).await,
-        DatabasePool::Postgres(p) => refresh_token_pg::delete_for_user(p, user_id).await,
-    }
-}
-
 pub async fn cleanup_expired(pool: &DatabasePool, now: i64) -> Result<()> {
     match pool {
         DatabasePool::Sqlite(p) => refresh_token_sq::cleanup_expired(p, now).await,

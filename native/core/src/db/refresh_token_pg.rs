@@ -51,14 +51,6 @@ pub async fn delete(pool: &PgPool, token_hash: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn delete_for_user(pool: &PgPool, user_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 pub async fn cleanup_expired(pool: &PgPool, now: i64) -> Result<()> {
     sqlx::query("DELETE FROM refresh_tokens WHERE expires_at <= $1")
         .bind(now)

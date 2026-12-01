@@ -125,10 +125,16 @@ fn find_stored_account(
     })
 }
 
-fn failure(id: String, account_id: String, error: String) -> SignInStoredAccountResult {
+fn failure(
+    id: String,
+    account_id: String,
+    error: String,
+    unauthorized: bool,
+) -> SignInStoredAccountResult {
     SignInStoredAccountResult {
         id,
         success: false,
+        unauthorized,
         access_token: String::new(),
         csrf_token: String::new(),
         expires_in: 0,
@@ -150,7 +156,7 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
         let account = match find_stored_account(&context.cfg().await.value, &msg.account_id) {
             Ok(account) => account,
             Err(error) => {
-                failure(msg.id, msg.account_id, error).send_signal_to_dart();
+                failure(msg.id, msg.account_id, error, false).send_signal_to_dart();
                 continue;
             }
         };
@@ -174,6 +180,7 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
                             msg.id,
                             msg.account_id,
                             format!("Invalid token response: {e}"),
+                            false,
                         )
                         .send_signal_to_dart();
                         continue;
@@ -181,10 +188,13 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
                 }
             }
             Ok(response) => {
+                let status = response.status();
                 failure(
                     msg.id,
                     msg.account_id,
-                    format!("Token exchange failed: {}", response.status()),
+                    format!("Token exchange failed: {status}"),
+                    status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN,
                 )
                 .send_signal_to_dart();
                 continue;
@@ -194,6 +204,7 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
                     msg.id,
                     msg.account_id,
                     format!("Token exchange failed: {e}"),
+                    false,
                 )
                 .send_signal_to_dart();
                 continue;
@@ -203,6 +214,7 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
         SignInStoredAccountResult {
             id: msg.id,
             success: true,
+            unauthorized: false,
             access_token: tokens.access_token,
             csrf_token: tokens.csrf_token,
             expires_in: tokens.expires_in,

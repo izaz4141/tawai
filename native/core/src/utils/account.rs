@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::db::{account, database::DatabaseManager, refresh_token};
+use crate::db::{account, database::DatabaseManager};
 use crate::signals::account::{
     CreateAccountRequest, CreateAccountResponse, DeleteAccountRequest, DeleteAccountResponse,
     GetUserByIdResponse, GetUserByUsernameResponse, UpdateAccountRequest, UpdateAccountResponse,
@@ -244,10 +244,7 @@ pub async fn update_user(
 
     if let Some(new_password) = &req.new_password {
         if !new_password.is_empty() {
-            account::change_password(db.pool(), &target.id, new_password)
-                .await
-                .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
-            refresh_token::delete_for_user(db.pool(), &target.id)
+            account::change_password_and_revoke_refresh_tokens(db.pool(), &target.id, new_password)
                 .await
                 .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
         }

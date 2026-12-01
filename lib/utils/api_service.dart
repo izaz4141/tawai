@@ -121,12 +121,18 @@ class APIService {
   Future<http.Response> _sendMultipart(
     http.MultipartRequest Function() build,
   ) async {
+    final generation = _sessionGeneration;
+    final origin = baseUrl;
+    final epoch = SettingsManager.sessionEpoch;
     final request = build();
     final authenticated = _isAuthenticatedRequest(request.headers);
     var response = await http.Response.fromStream(await request.send());
     if (response.statusCode == 401 &&
         authenticated &&
-        await _refreshAccessToken()) {
+        generation == _sessionGeneration &&
+        await _refreshAccessToken() &&
+        origin == baseUrl &&
+        SettingsManager.isCurrentSession(epoch)) {
       response = await http.Response.fromStream(await build().send());
     }
     return response;
@@ -188,10 +194,13 @@ class APIService {
     if (!kIsWeb) {
       final account = SettingsManager.currentAccount;
       if (account != null) {
-        final outcome = await SettingsManager.signInStoredAccount(account);
+        final outcome = await SettingsManager.signInStoredAccount(
+          account,
+          epoch: SettingsManager.sessionEpoch,
+        );
         if (outcome == StoredSignInOutcome.success) return true;
         if (outcome == StoredSignInOutcome.superseded) return false;
-        unauthorized = true;
+        if (outcome == StoredSignInOutcome.rejected) unauthorized = true;
       }
     }
 
@@ -346,7 +355,7 @@ class APIService {
     required String password,
   }) async {
     invalidateSession();
-    SettingsManager.beginSessionTransition();
+    final transition = SettingsManager.beginSessionTransition();
     try {
       final credentials = base64Encode(utf8.encode('$username:$password'));
 
@@ -368,6 +377,8 @@ class APIService {
         headers: requestHeaders,
       );
 
+      if (!SettingsManager.isCurrentSession(transition)) return false;
+
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is Map<String, dynamic>) {
@@ -383,9 +394,13 @@ class APIService {
           await SettingsManager.saveCurrentUser(
             SettingsManager.currentUserId.value ?? '',
           );
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.loadFromBackend();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.loadAllUserSettings();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.attachAutoSave();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           return true;
         }
       } else {
@@ -2523,6 +2538,9 @@ class APIService {
     required bool force,
   }) async {
     try {
+      final generation = _sessionGeneration;
+      final origin = baseUrl;
+      final epoch = SettingsManager.sessionEpoch;
       http.Request buildRequest() =>
           http.Request(
               'POST',
@@ -2541,8 +2559,14 @@ class APIService {
       var client = http.Client();
       var streamed = await client.send(buildRequest());
       if (streamed.statusCode == 401) {
+        final retryable =
+            _isAuthenticatedRequest(streamed.request?.headers) &&
+            generation == _sessionGeneration;
         client.close();
-        if (!await _refreshAccessToken()) {
+        if (!retryable ||
+            !await _refreshAccessToken() ||
+            origin != baseUrl ||
+            !SettingsManager.isCurrentSession(epoch)) {
           return (started: false, error: 'HTTP 401');
         }
         client = http.Client();
@@ -3529,23 +3553,30 @@ class APIService {
     _scheduleRefresh();
   }
 
+  /// Revokes the refresh token backing the current session, if there is one.
+  /// Native sign-in exchanges the stored API key for a session that carries
+  /// its own refresh token, so both platforms use the same revocation path.
+  Future<void> revokeSession() async {
+    final token = _refreshToken;
+    if (token.isEmpty && !kIsWeb) return;
+    try {
+      final headers = _authHeaders();
+      if (token.isNotEmpty) {
+        headers['X-Refresh-Token'] = token;
+      }
+      await http.post(
+        Uri.parse('$baseUrl/api/tawai/auth/logout'),
+        headers: headers,
+      );
+    } catch (e) {
+      log('Logout request failed: $e', level: LogLevel.error);
+    }
+  }
+
   Future<void> logout() async {
     invalidateSession();
     SettingsManager.beginSessionTransition();
-    if (kIsWeb) {
-      try {
-        final headers = _authHeaders();
-        if (_refreshToken.isNotEmpty) {
-          headers['X-Refresh-Token'] = _refreshToken;
-        }
-        await http.post(
-          Uri.parse('$baseUrl/api/tawai/auth/logout'),
-          headers: headers,
-        );
-      } catch (e) {
-        log('Logout request failed: $e', level: LogLevel.error);
-      }
-    }
+    await revokeSession();
     clearAuth();
   }
 
