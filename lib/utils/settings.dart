@@ -1083,14 +1083,17 @@ class SettingsManager {
           role: user.role,
         );
         currentUserId.value = user.userId;
-      }
 
-      await reloadConfig();
-      if (!isCurrentSession(epoch)) return;
-      await saveAll();
-      if (!isCurrentSession(epoch)) return;
-      await loadAllUserSettings();
-      if (!isCurrentSession(epoch)) return;
+        await reloadConfig();
+        if (!isCurrentSession(epoch)) return;
+        await saveAll();
+        if (!isCurrentSession(epoch)) return;
+        await loadAllUserSettings();
+        if (!isCurrentSession(epoch)) return;
+      } else {
+        currentUser.value = null;
+        currentUserId.value = null;
+      }
 
       APIService.isOnline.value = false;
       APIService.serverVersion.value = null;
