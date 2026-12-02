@@ -1014,16 +1014,21 @@ class SettingsManager {
   /// Exchanges the credential Rust retains for [account] into a session,
   /// keeping the API key out of Dart. Returns whether sign-in succeeded.
   ///
-  /// When [epoch] belongs to an older session transition the result is
-  /// discarded before any session or user state is written.
+  /// When [epoch] belongs to an older session transition, or a newer session
+  /// was installed while the exchange was in flight, the result is discarded
+  /// before any session or user state is written.
   static Future<StoredSignInOutcome> signInStoredAccount(
     Account account, {
     int? epoch,
   }) async {
     if (account.id.isEmpty) return StoredSignInOutcome.failed;
     final transition = epoch ?? beginSessionTransition();
+    final install = APIService.instance.sessionInstallVersion;
     final result = await BridgeService.instance.signInStoredAccount(account.id);
-    if (!isCurrentSession(transition)) return StoredSignInOutcome.superseded;
+    if (!isCurrentSession(transition) ||
+        install != APIService.instance.sessionInstallVersion) {
+      return StoredSignInOutcome.superseded;
+    }
     if (!result.success || result.accessToken.isEmpty) {
       return result.unauthorized
           ? StoredSignInOutcome.rejected
@@ -1035,6 +1040,7 @@ class SettingsManager {
       refreshToken: result.refreshToken,
       expiresIn: result.expiresIn,
       refreshExpiresIn: result.refreshExpiresIn,
+      installVersion: install,
     );
     currentUser.value = User(
       id: result.userId,

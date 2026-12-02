@@ -37,6 +37,9 @@ class APIService {
   Future<bool>? _refreshing;
   Future<bool>? _loggingIn;
   int _sessionGeneration = 0;
+  int _sessionInstall = 0;
+
+  int get sessionInstallVersion => _sessionInstall;
 
   /// Mirrors the timeout the hub uses for its API-key token exchange: auth
   /// calls must fail fast instead of stalling a logout or an account switch.
@@ -3584,7 +3587,10 @@ class APIService {
     String refreshToken = '',
     int expiresIn = 0,
     int refreshExpiresIn = 0,
+    int? installVersion,
   }) {
+    if (installVersion != null && installVersion != _sessionInstall) return;
+    _sessionInstall++;
     _sessionGeneration++;
     _jwt = accessToken;
     _csrfToken = csrfToken;
