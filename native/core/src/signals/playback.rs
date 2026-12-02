@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::audio::probe::AudioProbe;
+use crate::utils::scrubber;
 
 use super::library::TrackInfo;
 
@@ -30,12 +31,25 @@ pub struct PlayTrackRequest {
     pub bitrate: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Clone, Serialize, ToSchema)]
 pub struct PlayTrackResponse {
     pub id: String,
     pub file_path: String,
     pub error: Option<String>,
     pub headers: Option<Vec<(String, String)>>,
+}
+
+impl std::fmt::Debug for PlayTrackResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let file_path = scrubber::scrub(&self.file_path);
+
+        f.debug_struct("PlayTrackResponse")
+            .field("id", &self.id)
+            .field("file_path", &file_path)
+            .field("error", &self.error)
+            .field("headers", &self.headers)
+            .finish()
+    }
 }
 
 /// Ask the backend to probe the actual stream/file used for a track.
@@ -121,4 +135,46 @@ pub struct UpdateNowPlayingRequest {
 pub struct UpdateNowPlayingResponse {
     pub id: String,
     pub success: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayTrackResponse;
+
+    const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJsaXN0ZW5lciIsInNlZWQiOiJ0YXdhaSJ9.c2lnbmF0dXJl";
+
+    #[test]
+    fn debug_masks_playback_token_in_the_file_path() {
+        for file_path in [
+            format!("/api/tawai/playback/stream/track-1?token={JWT}"),
+            format!("/api/tawai/playback/stream/track-1/manifest.mpd?token={JWT}&bitrate=192"),
+        ] {
+            let response = PlayTrackResponse {
+                id: "req".to_string(),
+                file_path: file_path.clone(),
+                error: None,
+                headers: None,
+            };
+
+            let debug = format!("{response:?}");
+
+            assert!(!debug.contains(JWT), "debug leaked the token: {debug}");
+            assert!(debug.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn serialization_keeps_the_playback_token() {
+        let file_path = format!("/api/tawai/playback/stream/track-1?token={JWT}");
+        let response = PlayTrackResponse {
+            id: "req".to_string(),
+            file_path: file_path.clone(),
+            error: None,
+            headers: None,
+        };
+
+        let json = serde_json::to_value(&response).expect("serialize");
+
+        assert_eq!(json["file_path"], file_path);
+    }
 }
