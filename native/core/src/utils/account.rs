@@ -244,7 +244,7 @@ pub async fn update_user(
 
     if let Some(new_password) = &req.new_password {
         if !new_password.is_empty() {
-            account::change_password(db.pool(), &target.id, new_password)
+            account::change_password_and_revoke_refresh_tokens(db.pool(), &target.id, new_password)
                 .await
                 .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
         }

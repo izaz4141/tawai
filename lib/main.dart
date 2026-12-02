@@ -48,15 +48,24 @@ Future<void> main(List<String> args) async {
         initRustSignalLogger();
       }
 
-      String? masterKey;
       if (!kIsWeb) {
         await cleanupOldFiles();
-        masterKey = await getMasterKey();
-        final dbPath = await IOServiceFactory.create().getDatabasePath();
-        await BridgeService.instance.initDatabase(
-          dbPath,
-          masterKey: masterKey!,
-        );
+        final io = IOServiceFactory.create();
+        final home = await io.getConfigDir();
+        final deviceId = await getDeviceId();
+        if (!await BridgeService.instance.setTawaiHome(home, deviceId)) {
+          log(
+            'Failed to initialize Tawai home at $home',
+            level: LogLevel.error,
+          );
+          io.exit(1);
+          return;
+        }
+        if (!await BridgeService.instance.initDatabase()) {
+          log('Failed to initialize the database', level: LogLevel.error);
+          io.exit(1);
+          return;
+        }
       }
 
       await APIService.instance.init();
@@ -89,8 +98,6 @@ Future<void> main(List<String> args) async {
       if (!kIsWeb) {
         BridgeService.instance.startServer(
           port: SettingsManager.serverPort.value,
-          masterKey: masterKey!,
-          configPath: SettingsManager.configPath,
         );
 
         final users = await RinfService.instance.listUsers();
@@ -202,6 +209,7 @@ Future<void> _ensureFileAssociationRegistered() async {
 }
 
 Future<void> _resolveCurrentUser() async {
+  final epoch = SettingsManager.beginSessionTransition();
   final savedId = SettingsManager.currentUserId.value;
   if (savedId != null && savedId.isNotEmpty) {
     Account? account;
@@ -222,10 +230,20 @@ Future<void> _resolveCurrentUser() async {
         role: account.role,
       );
       SettingsManager.currentUserId.value = account.id;
-      if (!SettingsManager.requireLogin.value && account.apiKey.isNotEmpty) {
-        SettingsManager.isLoggedIn.value = true;
+      if (!SettingsManager.requireLogin.value) {
+        final outcome = await SettingsManager.signInStoredAccount(
+          account,
+          epoch: epoch,
+        );
+        if (!SettingsManager.isCurrentSession(epoch)) return;
+        if (outcome == StoredSignInOutcome.failed &&
+            account.apiKey.isNotEmpty) {
+          SettingsManager.isLoggedIn.value = true;
+        }
       }
+      if (!SettingsManager.isCurrentSession(epoch)) return;
       await SettingsManager.loadFromBackend();
+      if (!SettingsManager.isCurrentSession(epoch)) return;
       await SettingsManager.attachAutoSave();
       APIService.instance.restartPolling();
       return;

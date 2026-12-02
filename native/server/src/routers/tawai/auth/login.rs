@@ -1,16 +1,25 @@
-use crate::utils::security::{create_jwt_response, validate_jwt_request};
-use crate::utils::server::{SharedState, build_jwt_cookie};
+use crate::utils::security::{
+    create_jwt_response, create_session_response, refresh_token_user, revoke_refresh_token,
+    validate_jwt_request,
+};
+use crate::utils::server::{SharedState, build_session_cookies};
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use axum_extra::{TypedHeader, extract::CookieJar};
 use headers::{Authorization, authorization::Basic};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tawai_core::signals::User;
 use tawai_core::utils::{logger, security};
 use utoipa::ToSchema;
+
+#[derive(Deserialize)]
+pub struct LoginQuery {
+    #[serde(default)]
+    pub test: bool,
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct LoginResponse {
@@ -18,6 +27,10 @@ pub struct LoginResponse {
     pub access_token: String,
     pub csrf_token: String,
     pub expires_in: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_expires_in: Option<u64>,
 }
 
 #[utoipa::path(
@@ -34,6 +47,7 @@ pub async fn handle_login(
     State(state): State<SharedState>,
     jar: CookieJar,
     headers: HeaderMap,
+    Query(query): Query<LoginQuery>,
     TypedHeader(Authorization(auth)): TypedHeader<Authorization<Basic>>,
 ) -> impl IntoResponse {
     let mut authorized = false;
@@ -96,6 +110,38 @@ pub async fn handle_login(
         }
     }
 
+    // 3. Fall back to a still-valid refresh cookie so a browser reload works
+    // even after the short-lived access token has expired.
+    if !authorized {
+        if let Some(token) = jar.get("tawai_refresh") {
+            match refresh_token_user(&state, token.value()).await {
+                Ok(Some(user_id)) => {
+                    let db = state.context.db().await;
+                    let mk = match state.master_key() {
+                        Ok(key) => key,
+                        Err(status) => return status.into_response(),
+                    };
+                    match tawai_core::db::account::get_user_by_id(db.pool(), &user_id, &mk).await {
+                        Ok(user) => {
+                            authorized = true;
+                            logged_in_user = Some(user);
+                        }
+                        Err(e) => {
+                            logger::debug(&format!(
+                                "[Login] Refresh token subject '{}' is gone: {}",
+                                user_id, e
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    logger::warn(&format!("[Login] Refresh token lookup failed: {e}"));
+                }
+            }
+        }
+    }
+
     if !authorized {
         return (StatusCode::UNAUTHORIZED,).into_response();
     }
@@ -108,25 +154,61 @@ pub async fn handle_login(
         }
     };
 
-    let jwt_response = match create_jwt_response(&state, &user.id).await {
+    if query.test {
+        let jwt_response = match create_jwt_response(&state, &user.id).await {
+            Ok(res) => res,
+            Err(e) => {
+                logger::error(&format!(
+                    "[Login] Failed to issue JWT for '{}': {}",
+                    user.username, e
+                ));
+                return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
+            }
+        };
+
+        return axum::Json(LoginResponse {
+            user,
+            access_token: jwt_response.access_token,
+            csrf_token: jwt_response.csrf_token,
+            expires_in: jwt_response.expires_in,
+            refresh_token: None,
+            refresh_expires_in: None,
+        })
+        .into_response();
+    }
+
+    let session = match create_session_response(&state, &user.id).await {
         Ok(res) => res,
         Err(e) => {
             logger::error(&format!(
-                "[Login] Failed to issue JWT for '{}': {}",
+                "[Login] Failed to issue session for '{}': {}",
                 user.username, e
             ));
             return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
         }
     };
-    let jar = build_jwt_cookie(jar, &jwt_response);
+
+    // Only invalidate the previous credential once its replacement exists, so
+    // a failed session creation leaves the caller logged in.
+    if let Some(existing) = jar.get("tawai_refresh") {
+        if let Err(e) = revoke_refresh_token(&state, existing.value()).await {
+            logger::warn(&format!(
+                "[Login] Failed revoking previous refresh token: {e}"
+            ));
+        }
+    }
+
+    let jar = build_session_cookies(jar, &session);
 
     (
         jar,
         axum::Json(LoginResponse {
             user,
-            access_token: jwt_response.access_token,
-            csrf_token: jwt_response.csrf_token,
-            expires_in: jwt_response.expires_in,
+            access_token: session.access_token,
+            csrf_token: session.csrf_token,
+            expires_in: session.expires_in,
+            refresh_token: Some(session.refresh_token),
+            refresh_expires_in: Some(session.refresh_expires_in),
         }),
     )
         .into_response()

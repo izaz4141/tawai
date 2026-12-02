@@ -60,12 +60,22 @@ pub async fn create_user(
     Ok(user_id)
 }
 
-pub async fn change_password(pool: &SqlitePool, user_id: &str, new_hash: &str) -> Result<()> {
+pub async fn change_password_and_revoke_refresh_tokens(
+    pool: &SqlitePool,
+    user_id: &str,
+    new_hash: &str,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
         .bind(new_hash)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM refresh_tokens WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

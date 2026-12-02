@@ -1,0 +1,211 @@
+version = 1
+
+# Global settings. The manifest is a tree; Rust and Flutter flatten it to dotted
+# paths. A table named `items` under an array spec describes the array's items
+# and flattens to `[]`, so `accounts.saved.items.api_key` becomes
+# `accounts.saved[].api_key`.
+
+[settings.accounts.current_user]
+type = "string"
+default = ""
+scope = "device"
+
+[settings.accounts.saved]
+type = "array"
+item = "account"
+default = []
+scope = "device"
+
+[settings.accounts.saved.items.api_key]
+type = "string"
+default = ""
+scope = "device"
+secret = true
+
+[settings.accounts.saved.items.display_name]
+type = "string"
+default = ""
+scope = "device"
+
+[settings.accounts.saved.items.host]
+type = "string"
+default = "127.0.0.1"
+scope = "device"
+
+[settings.accounts.saved.items.id]
+type = "string"
+default = ""
+scope = "device"
+
+[settings.accounts.saved.items.label]
+type = "string"
+default = ""
+scope = "device"
+
+[settings.accounts.saved.items.port]
+type = "int"
+default = 8181
+scope = "device"
+
+[settings.accounts.saved.items.role]
+type = "string"
+default = "user"
+scope = "device"
+
+[settings.accounts.saved.items.username]
+type = "string"
+default = ""
+scope = "device"
+
+[settings.downloads.folder]
+type = "string"
+default = ""
+scope = "global"
+admin = true
+
+[settings.downloads.quality]
+type = "enum"
+values = ["best", "lossless", "high", "medium", "low"]
+default = "best"
+scope = "global"
+admin = true
+
+[settings.downloads.source]
+type = "enum"
+values = ["slskd", "nadekodon"]
+default = "slskd"
+scope = "global"
+admin = true
+
+[settings.integrations.nadekodon.api_key]
+type = "string"
+default = ""
+scope = "global"
+admin = true
+secret = true
+
+[settings.integrations.nadekodon.url]
+type = "string"
+default = ""
+scope = "global"
+admin = true
+
+[settings.integrations.slskd.api_key]
+type = "string"
+default = ""
+scope = "global"
+admin = true
+secret = true
+
+[settings.integrations.slskd.url]
+type = "string"
+default = ""
+scope = "global"
+admin = true
+
+[settings.interface.theme.custom_color]
+type = "color"
+default = "#FF4081"
+scope = "device"
+web_local = true
+
+[settings.interface.theme.dynamic_color]
+type = "bool"
+default = true
+scope = "device"
+web_local = true
+
+[settings.interface.theme.mode]
+type = "enum"
+values = ["system", "light", "dark"]
+default = "system"
+scope = "device"
+web_local = true
+
+[settings.interface.window.retreat_to_tray]
+type = "bool"
+default = true
+scope = "device"
+
+[settings.library.organization.naming_pattern]
+type = "string"
+default = "{album_artist??{artist?|/}|/}{album_artist?{album?|/}}{total_discs>1?{disc_padded}|-}{album_artist?{track_padded}| }{multi_artist?{artist}| - }{title}"
+scope = "global"
+admin = true
+
+[settings.playback.loop_mode]
+type = "enum"
+values = ["off", "one", "all"]
+default = "off"
+scope = "device"
+web_local = true
+
+[settings.playback.shuffle]
+type = "bool"
+default = false
+scope = "device"
+web_local = true
+
+[settings.playback.volume]
+type = "number"
+min = 0
+max = 1
+default = 1.0
+scope = "device"
+web_local = true
+
+[settings.server.host]
+type = "string"
+default = "127.0.0.1"
+scope = "device"
+admin = true
+
+[settings.server.port]
+type = "int"
+min = 1
+max = 65535
+default = 8181
+scope = "device"
+admin = true
+
+[settings.server.require_login]
+type = "bool"
+default = false
+scope = "device"
+admin = true
+
+[settings.system.check_nightly]
+type = "bool"
+default = false
+scope = "device"
+web_local = true
+
+# Per-user settings. These are stored as flat key/value rows, so the table keys
+# are the database keys and must stay flat.
+
+[user_settings.lyrics_prefersync]
+type = "bool"
+default = true
+
+[user_settings.preferred_bitrate]
+type = "string"
+default = "lossless"
+
+[user_settings.replay_gain_enabled]
+type = "bool"
+default = false
+
+[user_settings.replay_gain_preamp]
+type = "number"
+min = -12
+max = 12
+default = 0.0
+
+[user_settings.included_recommendations]
+type = "string"
+default = ""
+
+[user_settings.listenbrainz_token]
+type = "string"
+default = ""
+secret = true

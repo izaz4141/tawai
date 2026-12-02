@@ -9,12 +9,17 @@ use axum_extra::extract::CookieJar;
 use jsonwebtoken::{Algorithm, Header, TokenData, Validation};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
+use utoipa::ToSchema;
 
 use crate::utils::server::{SharedState, secure_compare};
+use tawai_core::db::refresh_token;
+use tawai_core::utils::helper::sha256_hex;
 use tawai_core::utils::master_key::KeyBytes;
 
 const JWT_ALGORITHM: Algorithm = Algorithm::HS256;
 const JWT_EXPIRY_HOURS: u64 = 3;
+pub const REFRESH_EXPIRY_DAYS: u64 = 14;
+const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct JwtClaims {
@@ -29,6 +34,15 @@ pub struct JwtResponse {
     pub access_token: String,
     pub csrf_token: String,
     pub expires_in: u64,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct SessionResponse {
+    pub access_token: String,
+    pub csrf_token: String,
+    pub expires_in: u64,
+    pub refresh_token: String,
+    pub refresh_expires_in: u64,
 }
 
 fn get_jwt_secret(state: &SharedState) -> Result<KeyBytes, jsonwebtoken::errors::Error> {
@@ -96,6 +110,79 @@ pub async fn create_jwt_response(
         csrf_token: csrf,
         expires_in,
     })
+}
+
+fn new_refresh_token() -> String {
+    use uuid::Uuid;
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub async fn create_session_response(
+    state: &SharedState,
+    user_id: &str,
+) -> anyhow::Result<SessionResponse> {
+    let access = create_jwt_response(state, user_id).await?;
+    let now = get_current_timestamp() as i64;
+    let expires_at = now + (REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY) as i64;
+    let refresh_token = new_refresh_token();
+    let db = state.context.db().await;
+    refresh_token::create(
+        db.pool(),
+        user_id,
+        &sha256_hex(&refresh_token),
+        expires_at,
+        now,
+    )
+    .await?;
+
+    Ok(SessionResponse {
+        access_token: access.access_token,
+        csrf_token: access.csrf_token,
+        expires_in: access.expires_in,
+        refresh_token,
+        refresh_expires_in: REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY,
+    })
+}
+
+pub async fn refresh_session(
+    state: &SharedState,
+    token: &str,
+) -> anyhow::Result<Option<SessionResponse>> {
+    let now = get_current_timestamp() as i64;
+    let hash = sha256_hex(token);
+    let db = state.context.db().await;
+    let Some(user_id) = refresh_token::get_user(db.pool(), &hash, now).await? else {
+        return Ok(None);
+    };
+
+    let expires_at = now + (REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY) as i64;
+    if !refresh_token::extend(db.pool(), &hash, expires_at, now).await? {
+        return Ok(None);
+    }
+
+    let access = create_jwt_response(state, &user_id).await?;
+    Ok(Some(SessionResponse {
+        access_token: access.access_token,
+        csrf_token: access.csrf_token,
+        expires_in: access.expires_in,
+        refresh_token: token.to_string(),
+        refresh_expires_in: REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY,
+    }))
+}
+
+pub async fn revoke_refresh_token(state: &SharedState, token: &str) -> anyhow::Result<()> {
+    let db = state.context.db().await;
+    refresh_token::delete(db.pool(), &sha256_hex(token)).await
+}
+
+/// Returns the user id for a still-valid refresh token without extending it.
+pub async fn refresh_token_user(
+    state: &SharedState,
+    token: &str,
+) -> anyhow::Result<Option<String>> {
+    let now = get_current_timestamp() as i64;
+    let db = state.context.db().await;
+    refresh_token::get_user(db.pool(), &sha256_hex(token), now).await
 }
 
 pub async fn validate_jwt_request(

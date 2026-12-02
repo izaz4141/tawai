@@ -30,6 +30,20 @@ class APIService {
 
   String _jwt = '';
   String _csrfToken = '';
+  String _refreshToken = '';
+  DateTime? _accessExpiresAt;
+  DateTime? _refreshExpiresAt;
+  Timer? _refreshTimer;
+  Future<bool>? _refreshing;
+  Future<bool>? _loggingIn;
+  int _sessionGeneration = 0;
+  int _sessionInstall = 0;
+
+  int get sessionInstallVersion => _sessionInstall;
+
+  /// Mirrors the timeout the hub uses for its API-key token exchange: auth
+  /// calls must fail fast instead of stalling a logout or an account switch.
+  static const Duration _authRequestTimeout = Duration(seconds: 10);
 
   bool get isAuthenticated => _jwt.isNotEmpty;
 
@@ -59,9 +73,217 @@ class APIService {
 
   String _newId() => DateTime.now().microsecondsSinceEpoch.toString();
 
+  bool _isAuthenticatedRequest(Map<String, String>? headers) {
+    if (headers == null) return false;
+    if (headers.containsKey('Authorization')) return false;
+    return headers.containsKey('Cookie') ||
+        headers.containsKey('X-API-Key') ||
+        headers.containsKey('X-CSRF-TOKEN');
+  }
+
+  Map<String, String>? _withFreshAuth(Map<String, String>? headers) {
+    if (headers == null) return null;
+    final extra = Map<String, String>.from(headers)
+      ..remove('Cookie')
+      ..remove('X-CSRF-TOKEN')
+      ..remove('X-API-Key');
+    return _authHeaders(extra: extra);
+  }
+
+  Future<http.Response> _authed(
+    Future<http.Response> Function(Map<String, String>? headers) send,
+    Map<String, String>? headers,
+  ) async {
+    final generation = _sessionGeneration;
+    final first = await send(headers);
+    if (first.statusCode != 401 ||
+        !_isAuthenticatedRequest(headers) ||
+        generation != _sessionGeneration) {
+      return first;
+    }
+    if (!await _refreshAccessToken()) return first;
+    return send(_withFreshAuth(headers));
+  }
+
+  Future<http.Response> _get(Uri url, {Map<String, String>? headers}) =>
+      _authed((h) => http.get(url, headers: h), headers);
+
+  Future<http.Response> _post(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) => _authed((h) => http.post(url, headers: h, body: body), headers);
+
+  Future<http.Response> _put(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) => _authed((h) => http.put(url, headers: h, body: body), headers);
+
+  Future<http.Response> _delete(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) => _authed((h) => http.delete(url, headers: h, body: body), headers);
+
+  Future<http.Response> _sendMultipart(
+    http.MultipartRequest Function() build,
+  ) async {
+    final generation = _sessionGeneration;
+    final origin = baseUrl;
+    final epoch = SettingsManager.sessionEpoch;
+    final request = build();
+    final authenticated = _isAuthenticatedRequest(request.headers);
+    var response = await http.Response.fromStream(await request.send());
+    if (response.statusCode == 401 &&
+        authenticated &&
+        generation == _sessionGeneration &&
+        await _refreshAccessToken() &&
+        origin == baseUrl &&
+        SettingsManager.isCurrentSession(epoch)) {
+      response = await http.Response.fromStream(await build().send());
+    }
+    return response;
+  }
+
+  /// Posts to an authentication endpoint with a deadline that also aborts the
+  /// underlying request, so a response arriving after the wait cannot apply
+  /// session cookies on the web.
+  Future<http.Response> _abortablePost(Uri url, Map<String, String> headers) {
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
+      'POST',
+      url,
+      abortTrigger: abort.future,
+    )..headers.addAll(headers);
+    return _readResponse(request).timeout(
+      _authRequestTimeout,
+      onTimeout: () {
+        if (!abort.isCompleted) abort.complete();
+        throw TimeoutException('POST $url timed out');
+      },
+    );
+  }
+
+  Future<http.Response> _readResponse(http.BaseRequest request) async {
+    final streamed = await request.send();
+    return http.Response.fromStream(streamed);
+  }
+
+  Future<bool> _refreshAccessToken() {
+    return _refreshing ??= _performRefresh()
+        .catchError((Object e) {
+          log('Token refresh failed: $e', level: LogLevel.error);
+          return false;
+        })
+        .whenComplete(() {
+          _refreshing = null;
+        });
+  }
+
+  Future<bool> _performRefresh() async {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    final generation = _sessionGeneration;
+    var unauthorized = false;
+
+    if (kIsWeb || _refreshToken.isNotEmpty) {
+      final headers = <String, String>{};
+      if (_refreshToken.isNotEmpty) {
+        headers['X-Refresh-Token'] = _refreshToken;
+      }
+      if (kIsWeb) {
+        final csrf = IOServiceFactory.create().getCookie('tawai_csrf');
+        if (csrf != null && csrf.isNotEmpty) {
+          headers['X-CSRF-TOKEN'] = csrf;
+        }
+      }
+      try {
+        final response = await _abortablePost(
+          Uri.parse('$baseUrl/api/tawai/auth/refresh'),
+          headers,
+        );
+        if (response.statusCode == 200) {
+          if (generation != _sessionGeneration) return false;
+          final data = jsonDecode(response.body);
+          if (data is Map<String, dynamic>) {
+            final accessToken = data['access_token'] as String? ?? '';
+            if (accessToken.isNotEmpty) {
+              _applySessionJson(data);
+              return true;
+            }
+          }
+        } else if (response.statusCode == 401) {
+          unauthorized = true;
+        }
+      } catch (e) {
+        log('Token refresh failed: $e', level: LogLevel.error);
+      }
+    }
+
+    if (generation != _sessionGeneration) return false;
+
+    if (!kIsWeb) {
+      final account = SettingsManager.currentAccount;
+      if (account != null) {
+        final outcome =
+            await SettingsManager.signInStoredAccount(
+              account,
+              epoch: SettingsManager.sessionEpoch,
+            ).timeout(
+              _authRequestTimeout,
+              onTimeout: () => StoredSignInOutcome.failed,
+            );
+        if (outcome == StoredSignInOutcome.success) return true;
+        if (outcome == StoredSignInOutcome.superseded) return false;
+        if (outcome == StoredSignInOutcome.rejected) unauthorized = true;
+      }
+    }
+
+    if (unauthorized && generation == _sessionGeneration) {
+      clearAuth();
+      SettingsManager.isLoggedIn.value = false;
+    }
+    return false;
+  }
+
+  void _applySessionJson(Map<String, dynamic> data) {
+    final accessToken = data['access_token'] as String? ?? '';
+    if (accessToken.isEmpty) return;
+    applySession(
+      accessToken: accessToken,
+      csrfToken: data['csrf_token'] as String? ?? '',
+      refreshToken: data['refresh_token'] as String? ?? '',
+      expiresIn: (data['expires_in'] as num?)?.toInt() ?? 0,
+      refreshExpiresIn: (data['refresh_expires_in'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  void _scheduleRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    final refreshExpiresAt = _refreshExpiresAt;
+    if (refreshExpiresAt != null && !refreshExpiresAt.isAfter(DateTime.now())) {
+      return;
+    }
+    final expiresAt = _accessExpiresAt;
+    if (expiresAt == null) return;
+    var delay =
+        expiresAt.difference(DateTime.now()) - const Duration(seconds: 30);
+    if (delay < const Duration(seconds: 5)) {
+      delay = const Duration(seconds: 5);
+    }
+    _refreshTimer = Timer(delay, () {
+      _refreshAccessToken();
+    });
+  }
+
   Future<void> init() async {
     if (kIsWeb) {
-      final success = await login(username: '', password: '');
+      var success = await login(username: '', password: '');
+      if (!success) {
+        success = await _refreshAccessToken();
+      }
       if (success) {
         SettingsManager.isLoggedIn.value = true;
       }
@@ -96,7 +318,7 @@ class APIService {
 
   Future<Uint8List?> getAlbumCover(String albumId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/albums/$albumId/cover'),
         headers: _authHeaders(),
       );
@@ -111,7 +333,7 @@ class APIService {
 
   Future<Uint8List?> getTrackCover(String trackId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/tracks/$trackId/cover'),
         headers: _authHeaders(),
       );
@@ -168,6 +390,21 @@ class APIService {
     required String username,
     required String password,
   }) async {
+    final pending = _login(username: username, password: password);
+    _loggingIn = pending;
+    try {
+      return await pending;
+    } finally {
+      if (identical(_loggingIn, pending)) _loggingIn = null;
+    }
+  }
+
+  Future<bool> _login({
+    required String username,
+    required String password,
+  }) async {
+    invalidateSession();
+    final transition = SettingsManager.beginSessionTransition();
     try {
       final credentials = base64Encode(utf8.encode('$username:$password'));
 
@@ -184,15 +421,18 @@ class APIService {
         }
       }
 
-      final response = await http.post(
+      final response = await _abortablePost(
         Uri.parse('$baseUrl/api/tawai/auth/login'),
-        headers: requestHeaders,
+        requestHeaders,
       );
+
+      if (!SettingsManager.isCurrentSession(transition)) return false;
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
-        _jwt = data['access_token'] as String? ?? '';
-        _csrfToken = data['csrf_token'] as String? ?? '';
+        if (data is Map<String, dynamic>) {
+          _applySessionJson(data);
+        }
 
         if (_jwt.isNotEmpty) {
           final userData = data['user'] as Map<String, dynamic>?;
@@ -203,9 +443,13 @@ class APIService {
           await SettingsManager.saveCurrentUser(
             SettingsManager.currentUserId.value ?? '',
           );
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.loadFromBackend();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.loadAllUserSettings();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           await SettingsManager.attachAutoSave();
+          if (!SettingsManager.isCurrentSession(transition)) return false;
           return true;
         }
       } else {
@@ -239,9 +483,10 @@ class APIService {
   }) async {
     try {
       final credentials = base64Encode(utf8.encode('$username:$password'));
-      final response = await http.post(
+      final base = host.contains('://') ? host : 'http://$host';
+      final response = await _post(
         Uri.parse(
-          '${host.contains('://') ? host : 'http://$host'}:$port/api/tawai/auth/login',
+          '${base.replaceFirst(RegExp(r'/+$'), '')}:$port/api/tawai/auth/login?test=true',
         ),
         headers: {'Authorization': 'Basic $credentials'},
       );
@@ -277,7 +522,7 @@ class APIService {
 
   Future<bool> regenerateApiKey() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/auth/generate-api'),
         headers: _authHeaders(),
       );
@@ -290,7 +535,6 @@ class APIService {
             id: user.id,
             username: user.username,
             displayName: user.displayName,
-            passwordHash: user.passwordHash,
             apiKey: newKey,
             role: user.role,
             createdAt: user.createdAt,
@@ -316,7 +560,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/system/fs/list',
       ).replace(queryParameters: {'path': path});
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         return FsListing.fromJson(
           jsonDecode(response.body) as Map<String, dynamic>,
@@ -334,7 +578,7 @@ class APIService {
 
   Future<bool> restartServer() async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/system/restart'),
         headers: _authHeaders(),
       );
@@ -354,7 +598,7 @@ class APIService {
 
   Future<void> _checkStatus() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/system/status'),
       );
       if (response.statusCode == 200) {
@@ -389,7 +633,7 @@ class APIService {
 
   Future<Map<String, dynamic>?> getSettings() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/settings/global'),
         headers: _authHeaders(),
       );
@@ -404,7 +648,7 @@ class APIService {
 
   Future<bool> saveSettings(Map<String, dynamic> settings) async {
     try {
-      final response = await http.put(
+      final response = await _put(
         Uri.parse('$baseUrl/api/tawai/settings/global'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(settings),
@@ -424,7 +668,7 @@ class APIService {
 
   Future<Map<String, String>> getAllUserSettings() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/settings/user'),
         headers: _authHeaders(),
       );
@@ -446,7 +690,7 @@ class APIService {
   /// this can never expose another user's setting.
   Future<String?> getUserSetting(String key) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse(
           '$baseUrl/api/tawai/settings/user/${Uri.encodeComponent(key)}',
         ),
@@ -468,7 +712,7 @@ class APIService {
   /// touches the global settings.
   Future<bool> setUserSetting(String key, String value) async {
     try {
-      final response = await http.put(
+      final response = await _put(
         Uri.parse(
           '$baseUrl/api/tawai/settings/user/${Uri.encodeComponent(key)}',
         ),
@@ -487,7 +731,7 @@ class APIService {
 
   Future<String?> getCurrentVersion(String app) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/version/current?app=$app'),
         headers: _authHeaders(),
       );
@@ -508,7 +752,7 @@ class APIService {
     bool atomic = true,
   }) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse(
           '$baseUrl/api/tawai/version/latest?owner=$owner&repo=$repo&nightly=$nightly&atomic=$atomic',
         ),
@@ -530,7 +774,7 @@ class APIService {
 
   Future<String?> compareVersions(List<String> versions) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/version/compare'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'versions': versions}),
@@ -559,7 +803,7 @@ class APIService {
         if (bitrate != null && bitrate.isNotEmpty && bitrate != 'lossless')
           'bitrate': bitrate,
       };
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/playback/play'),
         headers: {..._authHeaders(), 'Content-Type': 'application/json'},
         body: jsonEncode(body),
@@ -587,7 +831,7 @@ class APIService {
   Future<PreviewTrackResponse> previewTrack(TrackInfo track) async {
     try {
       final body = {'id': _newId(), 'track': track.toJson()};
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/playback/preview'),
         headers: {..._authHeaders(), 'Content-Type': 'application/json'},
         body: jsonEncode(body),
@@ -633,7 +877,7 @@ class APIService {
         if (track != null) 'track': track.toJson(),
         if (bitrate != null && bitrate.isNotEmpty) 'bitrate': bitrate,
       };
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/playback/probe'),
         headers: {..._authHeaders(), 'Content-Type': 'application/json'},
         body: jsonEncode(body),
@@ -668,7 +912,7 @@ class APIService {
 
   Future<TrackInfo?> getTrackInfo(String trackId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/tracks/$trackId'),
         headers: _authHeaders(),
       );
@@ -688,7 +932,7 @@ class APIService {
     required String source,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/discovery/lb/report'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -708,7 +952,7 @@ class APIService {
 
   Future<List<PlaybackRecord>> getHistory({int limit = 50}) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/playback/history?limit=$limit'),
         headers: _authHeaders(),
       );
@@ -747,7 +991,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/library/tracks',
       ).replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final list = json['tracks'] as List<dynamic>;
@@ -770,7 +1014,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/library/albums',
       ).replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final list = json['albums'] as List<dynamic>;
@@ -806,7 +1050,7 @@ class APIService {
 
   Future<List<ArtistInfo>> getArtists() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/artists'),
         headers: _authHeaders(),
       );
@@ -834,7 +1078,7 @@ class APIService {
 
   Future<List<PlaylistInfo>> getPlaylists() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/playlists'),
         headers: _authHeaders(),
       );
@@ -861,7 +1105,7 @@ class APIService {
 
   Future<String> createPlaylist(String name) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/playlists'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -882,7 +1126,7 @@ class APIService {
 
   Future<bool> deletePlaylist(String playlistId) async {
     try {
-      final response = await http.delete(
+      final response = await _delete(
         Uri.parse('$baseUrl/api/tawai/library/playlists/$playlistId'),
         headers: _authHeaders(),
       );
@@ -895,7 +1139,7 @@ class APIService {
 
   Future<({bool success, String? error})> deleteTrack(String trackId) async {
     try {
-      final response = await http.delete(
+      final response = await _delete(
         Uri.parse('$baseUrl/api/tawai/library/tracks/$trackId'),
         headers: _authHeaders(),
       );
@@ -920,7 +1164,7 @@ class APIService {
 
   Future<List<TrackInfo>> getPlaylistTracks(String playlistId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/playlists/$playlistId/tracks'),
         headers: _authHeaders(),
       );
@@ -940,7 +1184,7 @@ class APIService {
 
   Future<bool> addTrackToPlaylist(String playlistId, String trackId) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/playlists/$playlistId/tracks'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -961,7 +1205,7 @@ class APIService {
     String trackId,
   ) async {
     try {
-      final response = await http.delete(
+      final response = await _delete(
         Uri.parse(
           '$baseUrl/api/tawai/library/playlists/$playlistId/tracks/$trackId',
         ),
@@ -979,7 +1223,7 @@ class APIService {
     List<String> trackIds,
   ) async {
     try {
-      final response = await http.put(
+      final response = await _put(
         Uri.parse(
           '$baseUrl/api/tawai/library/playlists/$playlistId/tracks/reorder',
         ),
@@ -1008,7 +1252,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/download/list',
       ).replace(queryParameters: queryParams.isNotEmpty ? queryParams : null);
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final list = json['downloads'] as List<dynamic>;
@@ -1039,7 +1283,7 @@ class APIService {
   Future<List<DownloadRecord>> pollDownloads() async {
     try {
       final id = _newId();
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/poll'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -1077,7 +1321,7 @@ class APIService {
   Future<DownloadSearchResponse> search(String sourceType, String query) async {
     final id = _newId();
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/search'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': id, 'source_type': sourceType, 'query': query}),
@@ -1141,7 +1385,7 @@ class APIService {
         'user_id': userId,
       };
       if (extra != null) body['extra'] = extra;
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/create'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(body),
@@ -1177,7 +1421,7 @@ class APIService {
         'download_id': downloadId,
       };
       if (extra != null) body['extra'] = extra;
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/cancel'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(body),
@@ -1200,7 +1444,7 @@ class APIService {
     String? password,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/test-connection'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -1235,7 +1479,7 @@ class APIService {
 
   Future<String?> getInfo(String sourceType, String url) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/download/get-info'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -1266,7 +1510,7 @@ class APIService {
               '$baseUrl/api/tawai/library/identify/unidentified?source_id=${Uri.encodeQueryComponent(sourceId)}',
             )
           : Uri.parse('$baseUrl/api/tawai/library/identify/unidentified');
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         final list = body['tracks'] as List<dynamic>;
@@ -1286,7 +1530,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/library/identify/download-folder',
       );
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         final list = body['tracks'] as List<dynamic>;
@@ -1303,7 +1547,7 @@ class APIService {
 
   Future<List<TrackInfo>> listTracksBySource(String sourceId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/tracks/by-source/$sourceId'),
         headers: _authHeaders(),
       );
@@ -1323,7 +1567,7 @@ class APIService {
 
   Future<String?> getAlbumMbid(String albumId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/tracks/album-mbid/$albumId'),
         headers: _authHeaders(),
       );
@@ -1339,7 +1583,7 @@ class APIService {
 
   Future<List<MatchCandidate>> identifySingleTrack(String trackId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/identify/mb/track/$trackId'),
         headers: _authHeaders(),
       );
@@ -1388,7 +1632,7 @@ class APIService {
 
   Future<List<RecordingInfo>> searchMusicBrainz(String query) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse(
           '$baseUrl/api/tawai/identify/mb/search?query=${Uri.encodeQueryComponent(query)}',
         ),
@@ -1462,7 +1706,7 @@ class APIService {
 
   Future<GetReleaseTracksResponse> getReleaseTracks(String releaseId) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/identify/mb/release/$releaseId/tracks'),
         headers: _authHeaders(),
       );
@@ -1532,7 +1776,7 @@ class APIService {
 
   Future<RecordingInfo?> fetchRecording(String mbid) async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/identify/mb/recording/$mbid'),
         headers: _authHeaders(),
       );
@@ -1690,7 +1934,7 @@ class APIService {
       if (filePath != null) body['file_path'] = filePath;
       if (targetSourceId != null) body['target_source_id'] = targetSourceId;
 
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/identify/apply'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(body),
@@ -1720,7 +1964,7 @@ class APIService {
     String? filePath,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/identify/mb/fingerprint'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -1820,7 +2064,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/library/identify/lyrics',
       ).replace(queryParameters: params);
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         return LyricsResult(
@@ -1852,7 +2096,7 @@ class APIService {
               'prefer_sync': preferSync.toString(),
             },
           );
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as List<dynamic>;
         return json.map((j) {
@@ -1899,7 +2143,7 @@ class APIService {
     String? role,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/account/update'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -1963,7 +2207,7 @@ class APIService {
     String? role,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/account/create'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2005,7 +2249,7 @@ class APIService {
 
   Future<List<UserListItem>> listUsers() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/account/list'),
         headers: _authHeaders(),
       );
@@ -2040,7 +2284,7 @@ class APIService {
     required String targetUsername,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/account/delete'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2068,7 +2312,7 @@ class APIService {
 
   Future<bool> verifyPassword(String password) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/auth/verify-password'),
         headers: _authHeaders(extra: {'X-Password': password}),
       );
@@ -2087,7 +2331,7 @@ class APIService {
 
   Future<String?> encrypt(String plainText) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/auth/encrypt'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'plain_key': plainText}),
@@ -2104,7 +2348,7 @@ class APIService {
 
   Future<String?> decrypt(String encryptedText) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/auth/decrypt'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'encrypted_key': encryptedText}),
@@ -2125,7 +2369,7 @@ class APIService {
 
   Future<List<LibrarySourceInfo>> listLibrarySources() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/sources'),
         headers: _authHeaders(),
       );
@@ -2155,7 +2399,7 @@ class APIService {
 
   Future<List<LibrarySourceInfo>> listEditableSources() async {
     try {
-      final response = await http.get(
+      final response = await _get(
         Uri.parse('$baseUrl/api/tawai/library/sources/editable'),
         headers: _authHeaders(),
       );
@@ -2189,7 +2433,7 @@ class APIService {
     String sourceType,
   ) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/sources'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2213,7 +2457,7 @@ class APIService {
 
   Future<bool> removeLibrarySource(String sourceId) async {
     try {
-      final response = await http.delete(
+      final response = await _delete(
         Uri.parse('$baseUrl/api/tawai/library/sources/$sourceId'),
         headers: _authHeaders(),
       );
@@ -2229,7 +2473,7 @@ class APIService {
   >
   testSource(String sourceType, List<String> urls) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/sources/test'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2276,7 +2520,7 @@ class APIService {
   }) async {
     final id = _newId();
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/scan'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': id, 'force': force}),
@@ -2302,7 +2546,7 @@ class APIService {
   Future<({bool running, ScanProgressSignal? progress})> getScanStatus() async {
     final id = _newId();
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/scan/status'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': id}),
@@ -2343,8 +2587,10 @@ class APIService {
     required bool force,
   }) async {
     try {
-      final client = http.Client();
-      final request =
+      final generation = _sessionGeneration;
+      final origin = baseUrl;
+      final epoch = SettingsManager.sessionEpoch;
+      http.Request buildRequest() =>
           http.Request(
               'POST',
               Uri.parse('$baseUrl/api/tawai/library/scan/source'),
@@ -2358,7 +2604,23 @@ class APIService {
               'source_id': sourceId,
               'force': force,
             });
-      final streamed = await client.send(request);
+
+      var client = http.Client();
+      var streamed = await client.send(buildRequest());
+      if (streamed.statusCode == 401) {
+        final retryable =
+            _isAuthenticatedRequest(streamed.request?.headers) &&
+            generation == _sessionGeneration;
+        client.close();
+        if (!retryable ||
+            !await _refreshAccessToken() ||
+            origin != baseUrl ||
+            !SettingsManager.isCurrentSession(epoch)) {
+          return (started: false, error: 'HTTP 401');
+        }
+        client = http.Client();
+        streamed = await client.send(buildRequest());
+      }
       if (streamed.statusCode != 200) {
         client.close();
         return (started: false, error: 'HTTP ${streamed.statusCode}');
@@ -2469,7 +2731,7 @@ class APIService {
 
   Future<ReadFileTagsResponse?> readFileTags(String path) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/identify/tags/read'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'path': path}),
@@ -2527,7 +2789,7 @@ class APIService {
       };
       if (data.cover != null) body['cover'] = data.cover;
 
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/identify/tags/write'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(body),
@@ -2555,19 +2817,21 @@ class APIService {
     Uint8List bytes,
   ) async {
     try {
-      final request =
-          http.MultipartRequest(
-              'POST',
-              Uri.parse('$baseUrl/api/tawai/library/identify/tags/read-bytes'),
-            )
-            ..headers.addAll(_authHeaders())
-            ..fields['id'] = _newId()
-            ..fields['filename'] = filename
-            ..files.add(
-              http.MultipartFile.fromBytes('file', bytes, filename: filename),
-            );
-      final streamed = await request.send();
-      final response = await http.Response.fromStream(streamed);
+      final response = await _sendMultipart(
+        () =>
+            http.MultipartRequest(
+                'POST',
+                Uri.parse(
+                  '$baseUrl/api/tawai/library/identify/tags/read-bytes',
+                ),
+              )
+              ..headers.addAll(_authHeaders())
+              ..fields['id'] = _newId()
+              ..fields['filename'] = filename
+              ..files.add(
+                http.MultipartFile.fromBytes('file', bytes, filename: filename),
+              ),
+      );
       if (response.statusCode != 200) return null;
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       return _readFileTagsFromJson(data);
@@ -2586,57 +2850,66 @@ class APIService {
     try {
       // Multi-value fields travel as a single `; `-joined text field; the
       // server splits them back apart.
-      final request =
-          http.MultipartRequest(
-              'POST',
-              Uri.parse('$baseUrl/api/tawai/library/identify/tags/write-bytes'),
-            )
-            ..headers.addAll(_authHeaders())
-            ..fields.addAll({
-              'id': _newId(),
-              'filename': filename,
-              'title': data.title,
-              'artist': data.artist,
-              'artists': data.artists.join('; '),
-              'album': data.album,
-              'album_artist': data.albumArtist,
-              'album_artists': data.albumArtists.join('; '),
-              'genres': data.genres.join('; '),
-              'track_number': data.trackNumber.toString(),
-              'disc_number': data.discNumber.toString(),
-              'total_tracks': data.totalTracks.toString(),
-              'total_discs': data.totalDiscs.toString(),
-              'release_date': data.releaseDate ?? '',
-              'original_date': data.originalDate ?? '',
-              'media': data.media,
-              'script': data.script,
-              'record_label': data.recordLabel,
-              'release_country': data.releaseCountry,
-              'release_type': data.releaseType.join('; '),
-              'isrc': data.isrc,
-              'mbid_recording': data.mbidRecording,
-              'mbid_track': data.mbidTrack,
-              'mbid_artist': data.mbidArtist,
-              'mbid_release': data.mbidRelease,
-              'mbid_release_artist': data.mbidReleaseArtist,
-              'mbid_release_group': data.mbidReleaseGroup,
-              'artist_sort': data.artistSort,
-              'album_artist_sort': data.albumArtistSort,
-              'comment': data.comment ?? '',
-              'copyright': data.copyright ?? '',
-              'lyrics': data.lyrics ?? '',
-              'clear_cover': data.clearCover.toString(),
-            })
-            ..files.add(
-              http.MultipartFile.fromBytes('file', bytes, filename: filename),
-            );
-      if (data.cover != null) {
-        request.files.add(
-          http.MultipartFile.fromBytes('cover', data.cover!, filename: 'cover'),
-        );
+      http.MultipartRequest buildRequest() {
+        final request =
+            http.MultipartRequest(
+                'POST',
+                Uri.parse(
+                  '$baseUrl/api/tawai/library/identify/tags/write-bytes',
+                ),
+              )
+              ..headers.addAll(_authHeaders())
+              ..fields.addAll({
+                'id': _newId(),
+                'filename': filename,
+                'title': data.title,
+                'artist': data.artist,
+                'artists': data.artists.join('; '),
+                'album': data.album,
+                'album_artist': data.albumArtist,
+                'album_artists': data.albumArtists.join('; '),
+                'genres': data.genres.join('; '),
+                'track_number': data.trackNumber.toString(),
+                'disc_number': data.discNumber.toString(),
+                'total_tracks': data.totalTracks.toString(),
+                'total_discs': data.totalDiscs.toString(),
+                'release_date': data.releaseDate ?? '',
+                'original_date': data.originalDate ?? '',
+                'media': data.media,
+                'script': data.script,
+                'record_label': data.recordLabel,
+                'release_country': data.releaseCountry,
+                'release_type': data.releaseType.join('; '),
+                'isrc': data.isrc,
+                'mbid_recording': data.mbidRecording,
+                'mbid_track': data.mbidTrack,
+                'mbid_artist': data.mbidArtist,
+                'mbid_release': data.mbidRelease,
+                'mbid_release_artist': data.mbidReleaseArtist,
+                'mbid_release_group': data.mbidReleaseGroup,
+                'artist_sort': data.artistSort,
+                'album_artist_sort': data.albumArtistSort,
+                'comment': data.comment ?? '',
+                'copyright': data.copyright ?? '',
+                'lyrics': data.lyrics ?? '',
+                'clear_cover': data.clearCover.toString(),
+              })
+              ..files.add(
+                http.MultipartFile.fromBytes('file', bytes, filename: filename),
+              );
+        if (data.cover != null) {
+          request.files.add(
+            http.MultipartFile.fromBytes(
+              'cover',
+              data.cover!,
+              filename: 'cover',
+            ),
+          );
+        }
+        return request;
       }
-      final streamed = await request.send();
-      final response = await http.Response.fromStream(streamed);
+
+      final response = await _sendMultipart(buildRequest);
       if (response.statusCode == 200) {
         return (success: true, bytes: response.bodyBytes, error: null);
       }
@@ -2679,7 +2952,7 @@ class APIService {
     String? filePath,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/format-naming-preview'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2735,7 +3008,7 @@ class APIService {
         'pattern': ?pattern,
       };
       if (sourceId != null) body['source_id'] = sourceId;
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/rename-preview'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode(body),
@@ -2772,7 +3045,7 @@ class APIService {
     required List<String> trackIds,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/rename-apply'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2814,7 +3087,7 @@ class APIService {
     String? pattern,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/check-convention'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2857,7 +3130,7 @@ class APIService {
     required bool checkCover,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/missing-metadata'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -2904,7 +3177,7 @@ class APIService {
   Future<GetLibraryStatsResponse?> getLibraryStats() async {
     try {
       final uri = Uri.parse('$baseUrl/api/tawai/tools/stats');
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode != 200) return null;
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       final statsJson = data['stats'] as Map<String, dynamic>?;
@@ -2984,7 +3257,7 @@ class APIService {
     required bool synced,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/write-lyrics'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -3017,7 +3290,7 @@ class APIService {
     String? lang,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/romajize-lyrics'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -3054,7 +3327,7 @@ class APIService {
     String? sourceId,
   }) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/tools/find-duplicates'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -3112,7 +3385,7 @@ class APIService {
 
   Future<bool> updateNowPlaying(String trackId) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/discovery/lb/now-playing'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'track_id': trackId}),
@@ -3158,7 +3431,7 @@ class APIService {
       final uri = Uri.parse(
         '$baseUrl/api/tawai/discovery/lb$endpoint',
       ).replace(queryParameters: params);
-      final response = await http.get(uri, headers: _authHeaders());
+      final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final obj = jsonDecode(response.body) as Map<String, dynamic>;
         final list = obj['recommendations'] as List<dynamic>;
@@ -3205,7 +3478,7 @@ class APIService {
     String token,
   ) async {
     try {
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/discovery/lb/validate'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({'id': _newId(), 'token': token}),
@@ -3252,7 +3525,7 @@ class APIService {
   syncRecs({required String includedKeys}) async {
     try {
       final userId = SettingsManager.currentUserId.value ?? '';
-      final response = await http.post(
+      final response = await _post(
         Uri.parse('$baseUrl/api/tawai/discovery/sync-recs'),
         headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
         body: jsonEncode({
@@ -3285,23 +3558,105 @@ class APIService {
     );
   }
 
-  void clearAuth() {
+  /// Marks in-flight session work stale and cancels renewal without clearing
+  /// credentials, so pending refreshes cannot apply mid account transition.
+  void invalidateSession() {
+    _sessionGeneration++;
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _refreshing = null;
+  }
+
+  void clearAuth({bool keepRefreshToken = false}) {
+    _sessionGeneration++;
     _jwt = '';
     _csrfToken = '';
+    if (!keepRefreshToken) {
+      _refreshToken = '';
+    }
+    _accessExpiresAt = null;
+    _refreshExpiresAt = null;
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _refreshing = null;
+  }
+
+  void applySession({
+    required String accessToken,
+    required String csrfToken,
+    String refreshToken = '',
+    int expiresIn = 0,
+    int refreshExpiresIn = 0,
+    int? installVersion,
+  }) {
+    if (installVersion != null && installVersion != _sessionInstall) return;
+    _sessionInstall++;
+    _sessionGeneration++;
+    _jwt = accessToken;
+    _csrfToken = csrfToken;
+    if (refreshToken.isNotEmpty) {
+      _refreshToken = refreshToken;
+    }
+    final now = DateTime.now();
+    _accessExpiresAt = expiresIn > 0
+        ? now.add(Duration(seconds: expiresIn))
+        : null;
+    _refreshExpiresAt = refreshExpiresIn > 0
+        ? now.add(Duration(seconds: refreshExpiresIn))
+        : null;
+    _scheduleRefresh();
+  }
+
+  /// Revokes the refresh token backing the current session. Returns whether
+  /// the server confirmed the revocation so callers can keep the token for a
+  /// later retry instead of discarding the only copy of it.
+  Future<bool> revokeSession() async {
+    final token = _refreshToken;
+    if (token.isEmpty && !kIsWeb) return true;
+    try {
+      final headers = _authHeaders();
+      // On the web the cookie is the authoritative copy, and a login that
+      // completed during logout may already have replaced it.
+      if (!kIsWeb && token.isNotEmpty) {
+        headers['X-Refresh-Token'] = token;
+      }
+      final response = await http
+          .post(Uri.parse('$baseUrl/api/tawai/auth/logout'), headers: headers)
+          .timeout(_authRequestTimeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return true;
+      }
+      log(
+        'Logout failed with HTTP ${response.statusCode}',
+        level: LogLevel.error,
+      );
+    } catch (e) {
+      log('Logout request failed: $e', level: LogLevel.error);
+    }
+    return false;
   }
 
   Future<void> logout() async {
-    if (kIsWeb) {
-      try {
-        await http.post(
-          Uri.parse('$baseUrl/api/tawai/auth/logout'),
-          headers: _authHeaders(),
-        );
-      } catch (e) {
-        log('Logout request failed: $e', level: LogLevel.error);
-      }
+    final pendingLogin = _loggingIn;
+    final pendingRefresh = _refreshing;
+    invalidateSession();
+    final epoch = SettingsManager.beginSessionTransition();
+    // Let any response still in flight apply its cookies before the logout
+    // request clears them, otherwise the browser can keep a session we just
+    // declared logged out.
+    final pending = <Future<bool>>[
+      if (pendingLogin != null)
+        pendingLogin.timeout(_authRequestTimeout, onTimeout: () => false),
+      if (pendingRefresh != null)
+        pendingRefresh.timeout(_authRequestTimeout, onTimeout: () => false),
+    ];
+    if (pending.isNotEmpty) {
+      await Future.wait(pending).catchError((Object _) => const <bool>[]);
     }
-    clearAuth();
+    if (!SettingsManager.isCurrentSession(epoch)) return;
+    final revoked = await revokeSession();
+    if (!SettingsManager.isCurrentSession(epoch)) return;
+    clearAuth(keepRefreshToken: !revoked);
   }
 
   void dispose() {
@@ -3309,5 +3664,7 @@ class APIService {
     SettingsManager.serverHost.removeListener(restartPolling);
     SettingsManager.serverPort.removeListener(restartPolling);
     _stopPolling();
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
   }
 }

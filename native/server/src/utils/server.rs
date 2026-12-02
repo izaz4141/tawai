@@ -5,7 +5,7 @@ use tcore::utils;
 use crate::routers::create_router;
 use crate::utils::dash_locks::DashGenerationLocks;
 use crate::utils::ratelimit::RateLimiters;
-use crate::utils::security::JwtResponse;
+use crate::utils::security::{JwtResponse, SessionResponse};
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -67,6 +67,30 @@ pub fn build_jwt_cookie(jar: CookieJar, jwt: &JwtResponse) -> CookieJar {
         .max_age(TimeDuration::seconds(jwt.expires_in as i64))
         .build();
     jar.add(jwt_token).add(csrf_token)
+}
+
+pub fn build_session_cookies(jar: CookieJar, session: &SessionResponse) -> CookieJar {
+    let jwt = Cookie::build(("tawai_jwt", session.access_token.clone()))
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(TimeDuration::seconds(session.expires_in as i64))
+        .build();
+    let csrf = Cookie::build(("tawai_csrf", session.csrf_token.clone()))
+        .path("/")
+        .secure(true)
+        .same_site(SameSite::Lax)
+        .max_age(TimeDuration::seconds(session.expires_in as i64))
+        .build();
+    let refresh = Cookie::build(("tawai_refresh", session.refresh_token.clone()))
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(TimeDuration::seconds(session.refresh_expires_in as i64))
+        .build();
+    jar.add(jwt).add(csrf).add(refresh)
 }
 
 #[derive(Debug)]

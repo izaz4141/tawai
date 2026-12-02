@@ -41,6 +41,8 @@ pub const SENSITIVE_FIELDS: &[&str] = &[
     "set_cookie",
     "tawai_jwt",
     "tawai_csrf",
+    "tawai_refresh",
+    "x_refresh_token",
     "master_key",
     "plain_key",
     "encrypted_key",

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:toml/toml.dart';
 
 import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/logger.dart';
@@ -11,7 +12,6 @@ import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/rinf_service.dart';
 import 'package:tawai/utils/system_service.dart';
-import 'package:tawai/utils/helper.dart';
 import 'package:tawai/models/account.dart';
 import 'package:tawai/models/user.dart';
 
@@ -35,12 +35,27 @@ class _SettingBinding {
   static dynamic _identity(dynamic value) => value;
 }
 
-class SettingsManager {
-  static const String masterKeyFile = 'master.key';
+/// Result of exchanging a stored credential for a session.
+///
+/// [failed] is a transient condition (timeout, transport error, 5xx) where the
+/// credential may still be usable; [rejected] means the credential itself was
+/// refused and the session has to be dropped.
+enum StoredSignInOutcome { success, failed, rejected, superseded }
 
+class SettingsManager {
   /// The settings manifest. It is the single source of truth for the shape,
   /// defaults, scope and capabilities of the global settings document.
-  static const String schemaAsset = 'assets/docs/settings_schema.json';
+  static const String schemaAsset = 'assets/docs/settings_schema.toml';
+
+  static int _sessionEpoch = 0;
+
+  /// Starts a session transition, returning its identity. Every later sign-in
+  /// completion compares against this value and drops itself when superseded.
+  static int beginSessionTransition() => ++_sessionEpoch;
+
+  static bool isCurrentSession(int epoch) => epoch == _sessionEpoch;
+
+  static int get sessionEpoch => _sessionEpoch;
 
   static IOService? _ioServiceInstance;
 
@@ -50,7 +65,6 @@ class SettingsManager {
   static IOService get _ioService =>
       _ioServiceInstance ??= IOServiceFactory.create();
 
-  static late String configPath;
   static bool isFirstRun = false;
 
   /// The nested default document, folded from the manifest on startup.
@@ -67,6 +81,23 @@ class SettingsManager {
 
   /// Flat manifest entries, keyed by dotted path.
   static Map<String, dynamic> _specs = {};
+
+  /// Per-user setting entries, keyed by their flat database key.
+  static Map<String, dynamic> _userSpecs = {};
+
+  /// Keys that describe a schema node rather than a child setting.
+  static const Set<String> _specKeys = {
+    'type',
+    'values',
+    'default',
+    'scope',
+    'admin',
+    'secret',
+    'web_local',
+    'min',
+    'max',
+    'item',
+  };
 
   /// Every declared path that is device-local, web-local or admin-only.
   static final List<String> _devicePaths = [];
@@ -209,14 +240,60 @@ class SettingsManager {
   // Manifest
   // ---------------------------------------------------------------------------
 
+  /// Flattens the schema tree to dotted paths, using `[]` for array items.
+  static Map<String, dynamic> _flattenSettings(Map<String, dynamic> tree) {
+    final out = <String, dynamic>{};
+
+    void visitNode(Map<String, dynamic> node, String path) {
+      if (node.containsKey('type')) {
+        out[path] = node;
+        final isArray = node['type'] == 'array';
+        for (final entry in node.entries) {
+          if (_specKeys.contains(entry.key)) continue;
+          final child = entry.value;
+          if (child is! Map<String, dynamic>) continue;
+          final childPath = isArray && entry.key == 'items'
+              ? '$path[]'
+              : '$path.${entry.key}';
+          visitNode(child, childPath);
+        }
+        return;
+      }
+
+      for (final entry in node.entries) {
+        final child = entry.value;
+        if (child is! Map<String, dynamic>) continue;
+        final childPath = path.isEmpty ? entry.key : '$path.${entry.key}';
+        visitNode(child, childPath);
+      }
+    }
+
+    for (final entry in tree.entries) {
+      final child = entry.value;
+      if (child is! Map<String, dynamic>) continue;
+      visitNode(child, entry.key);
+    }
+    return out;
+  }
+
+  /// The schema load, shared by every caller that needs the manifest.
+  static Future<void>? _schemaLoaded;
+
+  static Future<void> _ensureSchema() => _schemaLoaded ??= _loadSchema();
+
   /// Reads the manifest and folds its defaults into a nested document.
   static Future<void> _loadSchema() async {
     try {
-      final raw =
-          json.decode(await rootBundle.loadString(schemaAsset))
-              as Map<String, dynamic>;
+      final raw = TomlDocument.parse(
+        await rootBundle.loadString(schemaAsset),
+      ).toMap();
       schemaVersion = (raw['version'] as num?)?.toInt() ?? 1;
-      _specs = Map<String, dynamic>.from(raw['settings'] as Map);
+      _specs = raw['settings'] is Map<String, dynamic>
+          ? _flattenSettings(raw['settings'] as Map<String, dynamic>)
+          : <String, dynamic>{};
+      _userSpecs = raw['user_settings'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(raw['user_settings'] as Map)
+          : <String, dynamic>{};
 
       _devicePaths.clear();
       _webLocalPaths.clear();
@@ -237,6 +314,18 @@ class SettingsManager {
     } catch (e) {
       log('Error loading settings schema asset: $e', level: LogLevel.error);
     }
+  }
+
+  /// Returns the schema default for a per-user setting.
+  static dynamic userSettingDefault(String key) {
+    final spec = _userSpecs[key];
+    return spec is Map ? spec['default'] : null;
+  }
+
+  static String _userSettingString(String key, Map<String, String> settings) {
+    final stored = settings[key];
+    if (stored != null) return stored;
+    return userSettingDefault(key)?.toString() ?? '';
   }
 
   /// Returns the manifest default for a dotted path.
@@ -376,7 +465,7 @@ class SettingsManager {
 
   static Future<void> init() async {
     _ioServiceInstance = IOServiceFactory.create();
-    await _loadSchema();
+    await _ensureSchema();
 
     if (kIsWeb) {
       // The web client keeps its device-only settings in the browser's
@@ -389,7 +478,6 @@ class SettingsManager {
     }
 
     final downloadsDir = await _ioService.getDownloadsDir();
-    final configDir = await _ioService.getConfigDir();
 
     String defaultDownloadFolder = '';
     if (PlatformService.isAndroid) {
@@ -408,9 +496,7 @@ class SettingsManager {
       }
     }
 
-    configPath = '$configDir/config.json';
-
-    final result = await RinfService.instance.initConfig(configPath);
+    final result = await RinfService.instance.initConfig();
     final data = result.settings;
     if (data != null) {
       await _applyFromJson(data);
@@ -693,28 +779,29 @@ class SettingsManager {
     if (userId.isEmpty) {
       return;
     }
+    await _ensureSchema();
     try {
       final settings = await BridgeService.instance.getAllUserSettings(userId);
 
-      if (settings.containsKey('lyrics_prefersync')) {
-        lyricsPrefersync.value = settings['lyrics_prefersync']! == 'true';
-      }
-      if (settings.containsKey('preferred_bitrate')) {
-        preferredBitrate.value = settings['preferred_bitrate']!;
-      }
-      if (settings.containsKey('listenbrainz_token')) {
-        listenbrainzToken.value = settings['listenbrainz_token']!;
-      }
-      if (settings.containsKey('included_recommendations')) {
-        includedRecommendations.value = settings['included_recommendations']!;
-      }
-      if (settings.containsKey('replay_gain_enabled')) {
-        replayGainEnabled.value = settings['replay_gain_enabled']! == 'true';
-      }
-      if (settings.containsKey('replay_gain_preamp')) {
-        replayGainPreamp.value =
-            double.tryParse(settings['replay_gain_preamp']!) ?? 0.0;
-      }
+      lyricsPrefersync.value =
+          _userSettingString('lyrics_prefersync', settings) == 'true';
+      preferredBitrate.value = _userSettingString(
+        'preferred_bitrate',
+        settings,
+      );
+      listenbrainzToken.value = _userSettingString(
+        'listenbrainz_token',
+        settings,
+      );
+      includedRecommendations.value = _userSettingString(
+        'included_recommendations',
+        settings,
+      );
+      replayGainEnabled.value =
+          _userSettingString('replay_gain_enabled', settings) == 'true';
+      replayGainPreamp.value =
+          double.tryParse(_userSettingString('replay_gain_preamp', settings)) ??
+          0.0;
     } catch (e) {
       // ignore
     }
@@ -762,7 +849,6 @@ class SettingsManager {
           id: user.id,
           username: user.username,
           displayName: user.displayName,
-          passwordHash: user.passwordHash,
           apiKey: u.apiKey,
           role: user.role,
           createdAt: user.createdAt,
@@ -793,7 +879,6 @@ class SettingsManager {
         id: user.id,
         username: user.username,
         displayName: user.displayName,
-        passwordHash: user.passwordHash,
         apiKey: result.decryptedApiKey,
         role: user.role,
         createdAt: user.createdAt,
@@ -830,23 +915,21 @@ class SettingsManager {
       await APIService.instance.restartServer();
       return;
     }
-    final masterKey = await getMasterKey();
-    BridgeService.instance.startServer(
-      port: serverPort.value,
-      masterKey: masterKey!,
-      configPath: configPath,
-    );
+    BridgeService.instance.startServer(port: serverPort.value);
   }
 
   static Future<void> loadFromBackend() async {
     if (!PlatformService().isRemote) return;
+    final epoch = sessionEpoch;
     // Write the pending changes first, so the reload reflects them.
     await flushPendingSaves();
+    if (!isCurrentSession(epoch)) return;
     // Drop the snapshot of whichever server we talked to before.
     _backendGlobals.clear();
     _backendLoaded = false;
     _readOnly = false;
     final data = await APIService.instance.getSettings();
+    if (!isCurrentSession(epoch)) return;
     if (data != null) {
       _applyingBackend = true;
       try {
@@ -855,6 +938,7 @@ class SettingsManager {
         _applyingBackend = false;
       }
       if (!_readOnly) {
+        if (!isCurrentSession(epoch)) return;
         _backendGlobals.addAll(_globalSnapshot());
         _backendLoaded = true;
       }
@@ -927,10 +1011,68 @@ class SettingsManager {
         .toList();
   }
 
+  /// Exchanges the credential Rust retains for [account] into a session,
+  /// keeping the API key out of Dart. Returns whether sign-in succeeded.
+  ///
+  /// When [epoch] belongs to an older session transition, or a newer session
+  /// was installed while the exchange was in flight, the result is discarded
+  /// before any session or user state is written.
+  static Future<StoredSignInOutcome> signInStoredAccount(
+    Account account, {
+    int? epoch,
+  }) async {
+    if (account.id.isEmpty) return StoredSignInOutcome.failed;
+    final transition = epoch ?? beginSessionTransition();
+    final install = APIService.instance.sessionInstallVersion;
+    final result = await BridgeService.instance.signInStoredAccount(account.id);
+    if (!isCurrentSession(transition) ||
+        install != APIService.instance.sessionInstallVersion) {
+      return StoredSignInOutcome.superseded;
+    }
+    if (!result.success || result.accessToken.isEmpty) {
+      return result.unauthorized
+          ? StoredSignInOutcome.rejected
+          : StoredSignInOutcome.failed;
+    }
+    APIService.instance.applySession(
+      accessToken: result.accessToken,
+      csrfToken: result.csrfToken,
+      refreshToken: result.refreshToken,
+      expiresIn: result.expiresIn,
+      refreshExpiresIn: result.refreshExpiresIn,
+      installVersion: install,
+    );
+    currentUser.value = User(
+      id: result.userId,
+      username: result.username,
+      displayName: result.displayName,
+      role: result.role,
+    );
+    currentUserId.value = result.userId;
+    isLoggedIn.value = true;
+    return StoredSignInOutcome.success;
+  }
+
+  /// The saved account backing [currentUserId], if any.
+  static Account? get currentAccount {
+    final id = currentUserId.value;
+    if (id == null || id.isEmpty) return null;
+    for (final account in accounts.value) {
+      if (account.id == id) return account;
+    }
+    return null;
+  }
+
   static Future<void> switchAccount(Account account) async {
+    final epoch = beginSessionTransition();
+    APIService.instance.invalidateSession();
     await detachAutoSave();
+    if (!isCurrentSession(epoch)) return;
     isLoggedIn.value = false;
+    await APIService.instance.revokeSession();
+    if (!isCurrentSession(epoch)) return;
     APIService.instance.clearAuth();
+    currentUser.value = null;
     serverHost.value = account.host;
     serverPort.value = account.port;
 
@@ -938,6 +1080,7 @@ class SettingsManager {
       final user = await RinfService.instance.getUserByUsername(
         account.username,
       );
+      if (!isCurrentSession(epoch)) return;
       if (user.found) {
         currentUser.value = User(
           id: user.userId,
@@ -946,11 +1089,17 @@ class SettingsManager {
           role: user.role,
         );
         currentUserId.value = user.userId;
-      }
 
-      await reloadConfig();
-      await saveAll();
-      await loadAllUserSettings();
+        await reloadConfig();
+        if (!isCurrentSession(epoch)) return;
+        await saveAll();
+        if (!isCurrentSession(epoch)) return;
+        await loadAllUserSettings();
+        if (!isCurrentSession(epoch)) return;
+      } else {
+        currentUser.value = null;
+        currentUserId.value = null;
+      }
 
       APIService.isOnline.value = false;
       APIService.serverVersion.value = null;
@@ -962,19 +1111,26 @@ class SettingsManager {
 
     APIService.isOnline.value = false;
     APIService.serverVersion.value = null;
-    if (!requireLogin.value && account.apiKey.isNotEmpty) {
-      currentUser.value = User(
-        id: account.id,
-        username: account.username,
-        displayName: account.displayName,
-        apiKey: account.apiKey,
-        role: account.role,
-      );
-      currentUserId.value = account.id;
-      isLoggedIn.value = true;
+    if (!requireLogin.value) {
+      final outcome = await signInStoredAccount(account, epoch: epoch);
+      if (outcome == StoredSignInOutcome.superseded) return;
+      if (outcome == StoredSignInOutcome.failed && account.apiKey.isNotEmpty) {
+        currentUser.value = User(
+          id: account.id,
+          username: account.username,
+          displayName: account.displayName,
+          apiKey: account.apiKey,
+          role: account.role,
+        );
+        currentUserId.value = account.id;
+        isLoggedIn.value = true;
+      }
     }
+    if (!isCurrentSession(epoch)) return;
     await saveCurrentUser(account.id);
+    if (!isCurrentSession(epoch)) return;
     await loadFromBackend();
+    if (!isCurrentSession(epoch)) return;
     SystemService().refreshVersions();
     await attachAutoSave();
     APIService.instance.restartPolling();
