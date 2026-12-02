@@ -30,7 +30,7 @@ pub async fn handle_decrypt(
     };
     Json(DecryptResponse {
         id: req.id,
-        decrypted_key,
+        decrypted_key: decrypted_key.into(),
     })
     .into_response()
 }

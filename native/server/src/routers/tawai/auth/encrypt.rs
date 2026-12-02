@@ -30,7 +30,7 @@ pub async fn handle_encrypt(
     };
     Json(EncryptResponse {
         id: req.id,
-        encrypted_key: encrypted_text,
+        encrypted_key: encrypted_text.into(),
     })
     .into_response()
 }

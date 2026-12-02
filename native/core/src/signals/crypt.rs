@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::utils::redacted::Redacted;
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct RequestNewApiKey {
     #[serde(default)]
@@ -13,36 +15,42 @@ pub struct RequestNewApiKey {
 pub struct NewApiKey {
     #[serde(default)]
     pub id: String,
-    pub encrypted_api_key: String,
-    pub decrypted_api_key: String,
+    #[schema(value_type = String)]
+    pub encrypted_api_key: Redacted<String>,
+    #[schema(value_type = String)]
+    pub decrypted_api_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct DecryptRequest {
     #[serde(default)]
     pub id: String,
-    pub encrypted_key: String,
+    #[schema(value_type = String)]
+    pub encrypted_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DecryptResponse {
     #[serde(default)]
     pub id: String,
-    pub decrypted_key: String,
+    #[schema(value_type = String)]
+    pub decrypted_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct EncryptRequest {
     #[serde(default)]
     pub id: String,
-    pub plain_key: String,
+    #[schema(value_type = String)]
+    pub plain_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct EncryptResponse {
     #[serde(default)]
     pub id: String,
-    pub encrypted_key: String,
+    #[schema(value_type = String)]
+    pub encrypted_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -50,9 +58,11 @@ pub struct Login {
     #[serde(default)]
     pub id: String,
     pub iuser: String,
-    pub ipass: String,
+    #[schema(value_type = String)]
+    pub ipass: Redacted<String>,
     pub ruser: String,
-    pub rpass: String,
+    #[schema(value_type = String)]
+    pub rpass: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

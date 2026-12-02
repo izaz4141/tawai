@@ -9,6 +9,7 @@ pub mod logger;
 pub mod master_key;
 pub mod paths;
 pub mod playback;
+pub mod redacted;
 pub mod redaction;
 pub mod romajize;
 pub mod scrubber;

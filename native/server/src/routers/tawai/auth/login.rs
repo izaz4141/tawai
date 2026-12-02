@@ -12,6 +12,7 @@ use axum_extra::{TypedHeader, extract::CookieJar};
 use headers::{Authorization, authorization::Basic};
 use serde::{Deserialize, Serialize};
 use tawai_core::signals::User;
+use tawai_core::utils::redacted::Redacted;
 use tawai_core::utils::{logger, security};
 use utoipa::ToSchema;
 
@@ -24,11 +25,14 @@ pub struct LoginQuery {
 #[derive(Serialize, ToSchema)]
 pub struct LoginResponse {
     pub user: User,
-    pub access_token: String,
-    pub csrf_token: String,
+    #[schema(value_type = String)]
+    pub access_token: Redacted<String>,
+    #[schema(value_type = String)]
+    pub csrf_token: Redacted<String>,
     pub expires_in: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub refresh_token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub refresh_token: Option<Redacted<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_expires_in: Option<u64>,
 }

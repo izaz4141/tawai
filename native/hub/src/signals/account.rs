@@ -61,7 +61,7 @@ impl From<tawai_core::signals::account::UserListItem> for UserListItem {
             username: u.username,
             display_name: u.display_name,
             role: u.role,
-            api_key: u.api_key,
+            api_key: u.api_key.into_inner(),
         }
     }
 }

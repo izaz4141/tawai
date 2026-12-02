@@ -120,10 +120,10 @@ pub async fn handle_update_account(context: Arc<AppContext>) {
         let req = tawai_core::signals::account::UpdateAccountRequest {
             id: msg.id.clone(),
             operator_user_id: msg.operator_user_id,
-            operator_password: msg.operator_password,
+            operator_password: msg.operator_password.into(),
             target_user_id: msg.target_user_id,
             new_username: msg.new_username,
-            new_password: msg.new_password,
+            new_password: msg.new_password.map(Into::into),
             display_name: msg.display_name,
             role: msg.role,
         };
@@ -137,7 +137,7 @@ pub async fn handle_update_account(context: Arc<AppContext>) {
                     username: response.username,
                     display_name: response.display_name,
                     role: response.role,
-                    api_key: response.api_key,
+                    api_key: response.api_key.into_inner(),
                 }
                 .send_signal_to_dart();
             }
@@ -171,9 +171,9 @@ pub async fn handle_create_account(context: Arc<AppContext>) {
         let req = tawai_core::signals::account::CreateAccountRequest {
             id: msg.id.clone(),
             admin_username: msg.admin_username,
-            admin_password: msg.admin_password,
+            admin_password: msg.admin_password.into(),
             username: msg.username,
-            password: msg.password,
+            password: msg.password.into(),
             display_name: msg.display_name,
             role: msg.role,
         };
@@ -187,7 +187,7 @@ pub async fn handle_create_account(context: Arc<AppContext>) {
                     username: response.username,
                     display_name: response.display_name,
                     role: response.role,
-                    api_key: response.api_key,
+                    api_key: response.api_key.into_inner(),
                 }
                 .send_signal_to_dart();
             }
@@ -221,7 +221,7 @@ pub async fn handle_delete_account(context: Arc<AppContext>) {
         let req = tawai_core::signals::account::DeleteAccountRequest {
             id: msg.id.clone(),
             admin_username: msg.admin_username,
-            admin_password: msg.admin_password,
+            admin_password: msg.admin_password.into(),
             target_username: msg.target_username,
         };
 

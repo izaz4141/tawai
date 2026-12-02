@@ -110,13 +110,14 @@ pub async fn handle_play_track(
                     format!(
                         "/api/tawai/playback/stream/{}/manifest.mpd?token={}&bitrate={}",
                         tid,
-                        jwt_resp.access_token,
+                        jwt_resp.access_token.expose(),
                         bitrate_kbps.unwrap_or(DEFAULT_DASH_BITRATE_KBPS)
                     )
                 } else {
                     format!(
                         "/api/tawai/playback/stream/{}?token={}",
-                        tid, jwt_resp.access_token
+                        tid,
+                        jwt_resp.access_token.expose()
                     )
                 }
             }

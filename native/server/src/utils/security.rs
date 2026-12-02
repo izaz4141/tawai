@@ -15,6 +15,7 @@ use crate::utils::server::{SharedState, secure_compare};
 use tawai_core::db::refresh_token;
 use tawai_core::utils::helper::sha256_hex;
 use tawai_core::utils::master_key::KeyBytes;
+use tawai_core::utils::redacted::Redacted;
 
 const JWT_ALGORITHM: Algorithm = Algorithm::HS256;
 const JWT_EXPIRY_HOURS: u64 = 3;
@@ -31,17 +32,20 @@ pub struct JwtClaims {
 
 #[derive(Serialize, Deserialize)]
 pub struct JwtResponse {
-    pub access_token: String,
-    pub csrf_token: String,
+    pub access_token: Redacted<String>,
+    pub csrf_token: Redacted<String>,
     pub expires_in: u64,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct SessionResponse {
-    pub access_token: String,
-    pub csrf_token: String,
+    #[schema(value_type = String)]
+    pub access_token: Redacted<String>,
+    #[schema(value_type = String)]
+    pub csrf_token: Redacted<String>,
     pub expires_in: u64,
-    pub refresh_token: String,
+    #[schema(value_type = String)]
+    pub refresh_token: Redacted<String>,
     pub refresh_expires_in: u64,
 }
 
@@ -106,8 +110,8 @@ pub async fn create_jwt_response(
     let expires_in = JWT_EXPIRY_HOURS * 3600;
 
     Ok(JwtResponse {
-        access_token,
-        csrf_token: csrf,
+        access_token: access_token.into(),
+        csrf_token: csrf.into(),
         expires_in,
     })
 }
@@ -139,7 +143,7 @@ pub async fn create_session_response(
         access_token: access.access_token,
         csrf_token: access.csrf_token,
         expires_in: access.expires_in,
-        refresh_token,
+        refresh_token: refresh_token.into(),
         refresh_expires_in: REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY,
     })
 }
@@ -165,7 +169,7 @@ pub async fn refresh_session(
         access_token: access.access_token,
         csrf_token: access.csrf_token,
         expires_in: access.expires_in,
-        refresh_token: token.to_string(),
+        refresh_token: token.to_string().into(),
         refresh_expires_in: REFRESH_EXPIRY_DAYS * SECONDS_PER_DAY,
     }))
 }

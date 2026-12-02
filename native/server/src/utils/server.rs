@@ -53,14 +53,14 @@ pub fn secure_compare(a: &str, b: &str) -> bool {
 }
 
 pub fn build_jwt_cookie(jar: CookieJar, jwt: &JwtResponse) -> CookieJar {
-    let jwt_token = Cookie::build(("tawai_jwt", jwt.access_token.clone()))
+    let jwt_token = Cookie::build(("tawai_jwt", jwt.access_token.expose().clone()))
         .path("/")
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(TimeDuration::seconds(jwt.expires_in as i64))
         .build();
-    let csrf_token = Cookie::build(("tawai_csrf", jwt.csrf_token.clone()))
+    let csrf_token = Cookie::build(("tawai_csrf", jwt.csrf_token.expose().clone()))
         .path("/")
         .secure(true)
         .same_site(SameSite::Lax)
@@ -70,20 +70,20 @@ pub fn build_jwt_cookie(jar: CookieJar, jwt: &JwtResponse) -> CookieJar {
 }
 
 pub fn build_session_cookies(jar: CookieJar, session: &SessionResponse) -> CookieJar {
-    let jwt = Cookie::build(("tawai_jwt", session.access_token.clone()))
+    let jwt = Cookie::build(("tawai_jwt", session.access_token.expose().clone()))
         .path("/")
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(TimeDuration::seconds(session.expires_in as i64))
         .build();
-    let csrf = Cookie::build(("tawai_csrf", session.csrf_token.clone()))
+    let csrf = Cookie::build(("tawai_csrf", session.csrf_token.expose().clone()))
         .path("/")
         .secure(true)
         .same_site(SameSite::Lax)
         .max_age(TimeDuration::seconds(session.expires_in as i64))
         .build();
-    let refresh = Cookie::build(("tawai_refresh", session.refresh_token.clone()))
+    let refresh = Cookie::build(("tawai_refresh", session.refresh_token.expose().clone()))
         .path("/")
         .secure(true)
         .http_only(true)
