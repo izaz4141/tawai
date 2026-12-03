@@ -101,10 +101,6 @@ curl -o docker-compose.yml https://raw.githubusercontent.com/izaz4141/tawai/refs
 # Set the required master key first (see docker-compose.yml / .env)
 echo "TAWAI_SERVER_MASTER_KEY=$(openssl rand -hex 32)" >> .env
 
-# Optional: ship JSON logs and traces
-export TAWAI_LOG_LEVEL=info
-export TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
-
 docker compose up -d
 ```
 
@@ -173,9 +169,10 @@ preserved when the app saves.
 
 The server logs through `tracing` to **stdout**, one JSON object per line, with
 `timestamp`, `level`, `target`, `message` and — for request-scoped events — a
-`trace_id`. Debug builds print a human-readable format to stderr instead.
-Nothing is written to `{TAWAI_HOME}/logs`; use your container runtime to collect
-stdout.
+`trace_id`. Debug builds print a human-readable format to stderr instead. If
+subscriber or exporter setup fails before tracing is enabled, `init` writes a
+plain fallback diagnostic to stderr. Nothing is written to `{TAWAI_HOME}/logs`;
+use your container runtime to collect both stdout and stderr.
 
 `TAWAI_LOG_LEVEL` takes `tracing` filter directives (`info`,
 `tawai_core=debug,info`, `tower_governor=warn`). `RUST_LOG` is deliberately

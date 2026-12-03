@@ -219,7 +219,7 @@ traces; `hub` does not, so Rinf's stdout is unchanged. See the README's
 [Logging and tracing](README.md#logging-and-tracing) section for the variables.
 
 ```sh
-cargo run -p tawai-server                        # JSON logs, no export
+cargo run -p tawai-server                        # human-readable logs to stderr, no export
 TAWAI_LOG_LEVEL=tawai_core=debug,info cargo run -p tawai-server
 TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run -p tawai-server
 ```
