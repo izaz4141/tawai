@@ -57,8 +57,10 @@ no `ItemKey` exists for it.
 
 **Master key**:
 32 random bytes, presented to the operator as 64 hex characters, that encrypt
-stored API keys and sign JWTs. Created once, supplied through
-`TAWAI_SERVER_MASTER_KEY`, and never sent to a client afterwards.
+stored API keys and sign JWTs. Supplied through `TAWAI_SERVER_MASTER_KEY`; on
+desktop, when neither that variable nor `{TAWAI_HOME}/config/master.key` exists,
+the app creates and writes the protected key file on first launch, then reads
+that file on later launches. Never sent to a client.
 _Avoid_: encryption key, root key, secret key, master password
 
 **API key**:

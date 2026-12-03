@@ -100,6 +100,7 @@ Prerequisites: Flutter 3.38.5 (FVM-managed), Rust toolchain, and FVM. See [DEVEL
 curl -o docker-compose.yml https://raw.githubusercontent.com/izaz4141/tawai/refs/heads/main/docker-compose.yml
 # Set the required master key first (see docker-compose.yml / .env)
 echo "TAWAI_SERVER_MASTER_KEY=$(openssl rand -hex 32)" >> .env
+
 docker compose up -d
 ```
 
@@ -128,8 +129,8 @@ native/
 
 | Variable | Required | Purpose |
 |----------|----------|---------|
-| `TAWAI_SERVER_MASTER_KEY` | Yes (server) | 64-hex master key; encrypts API keys + signs JWTs |
-| `TAWAI_HOME` | No | Base data folder (`config/`, `data/`, `logs/`); default `/home/tawai` |
+| `TAWAI_SERVER_MASTER_KEY` | Yes | 64-hex master key; encrypts stored API keys + signs JWTs. Required for the container and the standalone server; the desktop app uses it when set and otherwise resolves `{TAWAI_HOME}/config/master.key`, generating it on first run |
+| `TAWAI_HOME` | No | Base data folder; config at `config/config.toml`, database at `data/tawai.db`, downloads at `downloads/`; default `/home/tawai` |
 | `TAWAI_SERVER_HOST` | No | API bind address; default `127.0.0.1` (`0.0.0.0` in Docker) |
 | `TAWAI_SERVER_PORT` | No | API port; default `8181` |
 | `TAWAI_TRUSTED_PROXY` | No | Additional comma-separated proxy IPs/CIDRs allowed to set forwarded IP headers; loopback is always trusted |
@@ -139,8 +140,79 @@ native/
 | `TAWAI_SLSKD_API_KEY` | No | slskd API key |
 | `TAWAI_NADEKODON_URL` | No | Nadeko~don server URL |
 | `TAWAI_NADEKODON_API_KEY` | No | Nadeko~don API key |
+| `TAWAI_LOG_LEVEL` | No | `tracing` filter directives for the server. Default `info`. `RUST_LOG` is not read |
+| `TAWAI_OTEL_*` | No | OpenTelemetry settings (see [Logging and tracing](#logging-and-tracing)). Unprefixed `OTEL_*` is also accepted and wins when both are set |
 
-env vars override the values stored in `config.json` on every startup. 
+Environment variables override config-backed values from `config.toml` on every
+startup.
+
+### Configuration
+
+The global settings file is `{TAWAI_HOME}/config/config.toml`.
+
+Loading is layered, lowest precedence first:
+
+1. defaults from [`assets/docs/settings_schema.toml`](assets/docs/settings_schema.toml)
+2. `{TAWAI_HOME}/config/config.toml`
+3. config-backed environment variables: `TAWAI_SERVER_PORT`,
+   `TAWAI_SLSKD_URL`, `TAWAI_SLSKD_API_KEY`, `TAWAI_NADEKODON_URL`,
+   `TAWAI_NADEKODON_API_KEY`
+
+`TAWAI_SERVER_HOST` only overrides the server's bind address; it is not part of
+the config layer and is never written to the file. A missing `config.toml` is
+created from the schema defaults. A malformed `config.toml` is left untouched:
+the process runs on read-only defaults and logs the parse error. TOML has no
+`null`, and the file is machine-managed, so hand-written comments are not
+preserved when the app saves.
+
+### Logging and tracing
+
+The server logs through `tracing` to **stdout**, one JSON object per line, with
+`timestamp`, `level`, `target`, `message` and — for request-scoped events — a
+`trace_id`. Debug builds print a human-readable format to stderr instead. If
+subscriber or exporter setup fails before tracing is enabled, `init` writes a
+plain fallback diagnostic to stderr. Nothing is written to `{TAWAI_HOME}/logs`;
+use your container runtime to collect both stdout and stderr.
+
+`TAWAI_LOG_LEVEL` takes `tracing` filter directives (`info`,
+`tawai_core=debug,info`, `tower_governor=warn`). `RUST_LOG` is deliberately
+ignored so a stale shell export cannot change production logging.
+
+Every HTTP request produces one access-log line on the `tawai::access` target
+with `method`, `path`, `status` and `duration_ms`. Query strings are stripped
+before the line and before any span is created, so `?token=` never appears.
+Health checks (`/api/tawai/system/status`) and API docs (`/api/docs*`,
+`/api/openapi.json`) produce neither a span nor an access line.
+
+Distributed traces are exported over OTLP. Nothing is exported until an endpoint
+is configured:
+
+```sh
+TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+TAWAI_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+TAWAI_OTEL_TRACES_SAMPLER=parentbased_traceidratio
+TAWAI_OTEL_TRACES_SAMPLER_ARG=0.1
+```
+
+DASH manifests and every media segment are individual requests, so a trace per
+segment is a trace per segment: run a sampling ratio outside of development.
+Incoming W3C `traceparent` headers are honoured (`TAWAI_OTEL_PROPAGATORS`,
+default `tracecontext,baggage`), so a reverse proxy or frontend can contribute
+spans.
+
+Supported variables (each is also accepted as the unprefixed `OTEL_*` name,
+which takes precedence): `TAWAI_OTEL_SDK_DISABLED`,
+`TAWAI_OTEL_SERVICE_NAME` (default `tawai-server`),
+`TAWAI_OTEL_TRACES_EXPORTER`, `TAWAI_OTEL_TRACES_SAMPLER`,
+`TAWAI_OTEL_TRACES_SAMPLER_ARG`, `TAWAI_OTEL_PROPAGATORS`,
+`TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT`,
+`TAWAI_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+`TAWAI_OTEL_EXPORTER_OTLP_PROTOCOL`,
+`TAWAI_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`,
+`TAWAI_OTEL_EXPORTER_OTLP_HEADERS`,
+`TAWAI_OTEL_EXPORTER_OTLP_TRACES_HEADERS`,
+`TAWAI_OTEL_EXPORTER_OTLP_INSECURE`,
+`TAWAI_OTEL_EXPORTER_OTLP_CERTIFICATE`.
 
 ## Contributing
 

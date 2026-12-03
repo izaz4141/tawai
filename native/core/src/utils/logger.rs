@@ -58,21 +58,12 @@ impl FromStr for LogLevel {
     }
 }
 
-pub fn log_level() -> (LogLevel, Option<String>) {
-    match std::env::var("TAWAI_LOG_LEVEL") {
-        Ok(value) => {
-            let value = value.trim();
-            if value.is_empty() {
-                return (LogLevel::default(), None);
-            }
-
-            match value.parse() {
-                Ok(level) => (level, None),
-                Err(()) => (LogLevel::default(), Some(value.to_string())),
-            }
-        }
-        Err(_) => (LogLevel::default(), None),
-    }
+pub fn log_filter() -> String {
+    std::env::var("TAWAI_LOG_LEVEL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| LogLevel::default().as_directive().to_string())
 }
 
 pub fn enable_tracing() {
