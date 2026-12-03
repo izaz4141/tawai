@@ -18,9 +18,8 @@ pub async fn handle_login(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
 
-        let success =
-            validate_password(msg.rpass.as_str(), msg.ipass.as_str()).unwrap_or(false)
-                & (msg.iuser == msg.ruser);
+        let success = validate_password(msg.rpass.as_str(), msg.ipass.as_str()).unwrap_or(false)
+            & (msg.iuser == msg.ruser);
 
         let Some(mk) = master_key_or_log(&context) else {
             LoginResult {

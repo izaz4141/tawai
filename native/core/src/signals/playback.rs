@@ -42,12 +42,18 @@ pub struct PlayTrackResponse {
 impl std::fmt::Debug for PlayTrackResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let file_path = scrubber::scrub(&self.file_path);
+        let headers = self.headers.as_ref().map(|headers| {
+            headers
+                .iter()
+                .map(|(name, _)| (name.as_str(), "[REDACTED]"))
+                .collect::<Vec<_>>()
+        });
 
         f.debug_struct("PlayTrackResponse")
             .field("id", &self.id)
             .field("file_path", &file_path)
             .field("error", &self.error)
-            .field("headers", &self.headers)
+            .field("headers", &headers)
             .finish()
     }
 }
@@ -176,5 +182,49 @@ mod tests {
         let json = serde_json::to_value(&response).expect("serialize");
 
         assert_eq!(json["file_path"], file_path);
+    }
+
+    #[test]
+    fn debug_masks_playback_header_values() {
+        let response = PlayTrackResponse {
+            id: "req".to_string(),
+            file_path: "/api/tawai/playback/stream/track-1".to_string(),
+            error: None,
+            headers: Some(vec![
+                (
+                    "Authorization".to_string(),
+                    "Bearer header-s3cret".to_string(),
+                ),
+                ("X-API-Key".to_string(), "key-s3cret".to_string()),
+            ]),
+        };
+
+        let debug = format!("{response:?}");
+
+        assert!(!debug.contains("header-s3cret"));
+        assert!(!debug.contains("key-s3cret"));
+        assert!(debug.contains("Authorization"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn serialization_keeps_the_playback_headers() {
+        let headers = vec![
+            (
+                "Authorization".to_string(),
+                "Bearer header-s3cret".to_string(),
+            ),
+            ("X-API-Key".to_string(), "key-s3cret".to_string()),
+        ];
+        let response = PlayTrackResponse {
+            id: "req".to_string(),
+            file_path: "/api/tawai/playback/stream/track-1".to_string(),
+            error: None,
+            headers: Some(headers.clone()),
+        };
+
+        let json = serde_json::to_value(&response).expect("serialize");
+
+        assert_eq!(json["headers"], serde_json::json!(headers));
     }
 }

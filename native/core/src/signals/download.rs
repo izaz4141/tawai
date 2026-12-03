@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::utils::redacted::Redacted;
+
 // --- Generic download record / list ---
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -219,9 +221,11 @@ pub struct DownloadTestConnectionRequest {
     pub id: String,
     pub source_type: String,
     pub url: Option<String>,
-    pub token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub token: Option<Redacted<String>>,
     pub username: Option<String>,
-    pub password: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub password: Option<Redacted<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -261,4 +265,54 @@ pub struct DownloadsPollRequest {
 pub struct DownloadsPollResponse {
     pub id: String,
     pub downloads: Vec<DownloadRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DownloadTestConnectionRequest;
+
+    fn request() -> DownloadTestConnectionRequest {
+        DownloadTestConnectionRequest {
+            id: "req".to_string(),
+            source_type: "slskd".to_string(),
+            url: Some("http://localhost:5030".to_string()),
+            token: Some("token-s3cret".to_string().into()),
+            username: Some("alice".to_string()),
+            password: Some("pass-s3cret".to_string().into()),
+        }
+    }
+
+    #[test]
+    fn debug_redacts_connection_credentials() {
+        let debug = format!("{:?}", request());
+
+        assert!(!debug.contains("token-s3cret"));
+        assert!(!debug.contains("pass-s3cret"));
+        assert!(debug.contains("Redacted(<redacted>)"));
+    }
+
+    #[test]
+    fn serialization_keeps_optional_connection_credentials() {
+        let json = serde_json::to_value(request()).expect("serialize");
+
+        assert_eq!(json["token"], "token-s3cret");
+        assert_eq!(json["password"], "pass-s3cret");
+    }
+
+    #[test]
+    fn serialization_preserves_missing_credentials() {
+        let request = DownloadTestConnectionRequest {
+            id: "req".to_string(),
+            source_type: "slskd".to_string(),
+            url: None,
+            token: None,
+            username: None,
+            password: None,
+        };
+
+        let json = serde_json::to_value(request).expect("serialize");
+
+        assert_eq!(json["token"], serde_json::Value::Null);
+        assert_eq!(json["password"], serde_json::Value::Null);
+    }
 }
