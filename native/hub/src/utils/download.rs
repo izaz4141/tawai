@@ -566,9 +566,9 @@ pub async fn handle_download_test_connection(context: Arc<AppContext>) {
             id: msg.id.clone(),
             source_type: msg.source_type.clone(),
             url: msg.url.clone(),
-            token: msg.token.clone(),
+            token: msg.token.map(|token| token.into_inner()),
             username: msg.username.clone(),
-            password: msg.password.clone(),
+            password: msg.password.map(|password| password.into_inner()),
         };
         let result = DownloadClient::test_connection(&request, &cfg, context.client()).await;
 

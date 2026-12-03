@@ -1,3 +1,4 @@
+use crate::secret;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
@@ -191,14 +192,60 @@ pub struct DownloadSearchResponse {
 }
 
 // Test connection
-#[derive(Deserialize, DartSignal)]
+#[derive(Debug, Deserialize, DartSignal)]
 pub struct DownloadTestConnectionRequest {
     pub id: String,
     pub source_type: String,
     pub url: Option<String>,
-    pub token: Option<String>,
+    pub token: Option<secret::String>,
     pub username: Option<String>,
-    pub password: Option<String>,
+    pub password: Option<secret::String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DownloadTestConnectionRequest;
+
+    fn request() -> DownloadTestConnectionRequest {
+        DownloadTestConnectionRequest {
+            id: "req".to_string(),
+            source_type: "sabnzbd".to_string(),
+            url: Some("http://localhost:8080".to_string()),
+            token: Some("token-s3cret".into()),
+            username: Some("alice".to_string()),
+            password: Some("pass-s3cret".into()),
+        }
+    }
+
+    #[test]
+    fn download_test_connection_debug_redacts_credentials() {
+        let debug = format!("{:?}", request());
+
+        assert!(!debug.contains("token-s3cret"));
+        assert!(!debug.contains("pass-s3cret"));
+        assert!(debug.contains("Redacted(<redacted>)"));
+    }
+
+    #[test]
+    fn download_test_connection_deserialises_credentials() {
+        let json = serde_json::json!({
+            "id": "req",
+            "source_type": "sabnzbd",
+            "url": "http://localhost:8080",
+            "token": "token-s3cret",
+            "username": "alice",
+            "password": "pass-s3cret",
+        });
+
+        let request = serde_json::from_value::<DownloadTestConnectionRequest>(json);
+
+        assert!(matches!(
+            request,
+            Ok(value)
+                if value.token.as_ref().map(|v| v.as_str()) == Some("token-s3cret")
+                    && value.password.as_ref().map(|v| v.as_str()) == Some("pass-s3cret")
+        ));
+    }
 }
 
 #[derive(Serialize, RustSignal)]

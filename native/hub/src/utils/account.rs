@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use rinf::{DartSignal, RustSignal};
 
+use crate::secret;
 use crate::signals::account::{
     CreateAccountRequest, CreateAccountResponse, DeleteAccountRequest, DeleteAccountResponse,
     GetUserByIdRequest, GetUserByIdResponse, GetUserByUsernameRequest, GetUserByUsernameResponse,
@@ -137,7 +138,7 @@ pub async fn handle_update_account(context: Arc<AppContext>) {
                     username: response.username,
                     display_name: response.display_name,
                     role: response.role,
-                    api_key: response.api_key.into_inner(),
+                    api_key: response.api_key.into(),
                 }
                 .send_signal_to_dart();
             }
@@ -150,7 +151,7 @@ pub async fn handle_update_account(context: Arc<AppContext>) {
                     username: String::new(),
                     display_name: String::new(),
                     role: String::new(),
-                    api_key: String::new(),
+                    api_key: secret::String::default(),
                 }
                 .send_signal_to_dart();
             }
@@ -187,7 +188,7 @@ pub async fn handle_create_account(context: Arc<AppContext>) {
                     username: response.username,
                     display_name: response.display_name,
                     role: response.role,
-                    api_key: response.api_key.into_inner(),
+                    api_key: response.api_key.into(),
                 }
                 .send_signal_to_dart();
             }
@@ -200,7 +201,7 @@ pub async fn handle_create_account(context: Arc<AppContext>) {
                     username: req.username,
                     display_name: String::new(),
                     role: String::new(),
-                    api_key: String::new(),
+                    api_key: secret::String::default(),
                 }
                 .send_signal_to_dart();
             }
@@ -256,7 +257,8 @@ pub async fn handle_verify_password(context: Arc<AppContext>) {
             None => continue,
         };
 
-        let valid = caccount::verify_current_password(&db, &mk, &msg.user_id, &msg.password).await;
+        let valid =
+            caccount::verify_current_password(&db, &mk, &msg.user_id, msg.password.as_str()).await;
 
         VerifyPasswordResponse { id: msg.id, valid }.send_signal_to_dart();
     }
