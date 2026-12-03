@@ -1,3 +1,4 @@
+mod secret;
 mod signals;
 mod utils;
 

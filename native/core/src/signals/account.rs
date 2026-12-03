@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::utils::redacted::Redacted;
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct GenerateApiKeyRequest {
     #[serde(default)]
@@ -13,7 +15,8 @@ pub struct GenerateApiKeyRequest {
 pub struct ApiKeyResponse {
     #[serde(default)]
     pub id: String,
-    pub api_key: String,
+    #[schema(value_type = String)]
+    pub api_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -22,7 +25,8 @@ pub struct UserListItem {
     pub username: String,
     pub display_name: String,
     pub role: String,
-    pub api_key: String,
+    #[schema(value_type = String)]
+    pub api_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -79,10 +83,12 @@ pub struct UpdateAccountRequest {
     #[serde(default)]
     pub id: String,
     pub operator_user_id: String,
-    pub operator_password: String,
+    #[schema(value_type = String)]
+    pub operator_password: Redacted<String>,
     pub target_user_id: String,
     pub new_username: Option<String>,
-    pub new_password: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub new_password: Option<Redacted<String>>,
     pub display_name: Option<String>,
     pub role: Option<String>,
 }
@@ -96,7 +102,8 @@ pub struct UpdateAccountResponse {
     pub username: String,
     pub display_name: String,
     pub role: String,
-    pub api_key: String,
+    #[schema(value_type = String)]
+    pub api_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -104,9 +111,11 @@ pub struct CreateAccountRequest {
     #[serde(default)]
     pub id: String,
     pub admin_username: String,
-    pub admin_password: String,
+    #[schema(value_type = String)]
+    pub admin_password: Redacted<String>,
     pub username: String,
-    pub password: String,
+    #[schema(value_type = String)]
+    pub password: Redacted<String>,
     pub display_name: Option<String>,
     pub role: Option<String>,
 }
@@ -120,7 +129,8 @@ pub struct CreateAccountResponse {
     pub username: String,
     pub display_name: String,
     pub role: String,
-    pub api_key: String,
+    #[schema(value_type = String)]
+    pub api_key: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -128,7 +138,8 @@ pub struct DeleteAccountRequest {
     #[serde(default)]
     pub id: String,
     pub admin_username: String,
-    pub admin_password: String,
+    #[schema(value_type = String)]
+    pub admin_password: Redacted<String>,
     pub target_username: String,
 }
 
@@ -145,7 +156,8 @@ pub struct VerifyPasswordRequest {
     #[serde(default)]
     pub id: String,
     pub user_id: String,
-    pub password: String,
+    #[schema(value_type = String)]
+    pub password: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

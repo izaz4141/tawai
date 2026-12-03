@@ -171,7 +171,7 @@ pub async fn create_user(
         username: req.username.clone(),
         display_name,
         role: role.to_string(),
-        api_key,
+        api_key: api_key.into(),
     })
 }
 

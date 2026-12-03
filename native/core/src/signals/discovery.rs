@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::signals::metadata::RecordingInfo;
+use crate::utils::redacted::Redacted;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DiscoveryRecording {
@@ -97,7 +98,8 @@ pub struct GetLBRecommendationsResponse {
 pub struct ValidateLBTokenRequest {
     #[serde(default)]
     pub id: String,
-    pub token: String,
+    #[schema(value_type = String)]
+    pub token: Redacted<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -4,6 +4,7 @@ use tawai_core::utils::paths;
 use tawai_server::routers::create_router;
 use tawai_server::utils::server::{AppState, run_server};
 
+use crate::secret;
 use crate::signals::account::{ApiKeyResponse, GenerateApiKeyRequest};
 use crate::signals::crypt::{
     DecryptRequest, DecryptResponse, EncryptRequest, EncryptResponse, NewApiKey, RequestNewApiKey,
@@ -31,7 +32,7 @@ pub async fn handle_generate_api_key(context: Arc<AppContext>) {
             .unwrap_or_default();
         ApiKeyResponse {
             id: msg.id,
-            api_key,
+            api_key: api_key.into(),
         }
         .send_signal_to_dart();
     }
@@ -44,8 +45,8 @@ pub async fn handle_api_key_generation(context: Arc<AppContext>) {
         let Some(master_key) = master_key_or_log(&context) else {
             NewApiKey {
                 id: msg.id,
-                encrypted_api_key: String::new(),
-                decrypted_api_key: String::new(),
+                encrypted_api_key: secret::String::default(),
+                decrypted_api_key: secret::String::default(),
             }
             .send_signal_to_dart();
             continue;
@@ -62,8 +63,8 @@ pub async fn handle_api_key_generation(context: Arc<AppContext>) {
                 logger::error(&format!("Encryption failed: {}", e));
                 NewApiKey {
                     id: msg.id,
-                    encrypted_api_key: String::new(),
-                    decrypted_api_key: String::new(),
+                    encrypted_api_key: secret::String::default(),
+                    decrypted_api_key: secret::String::default(),
                 }
                 .send_signal_to_dart();
                 continue;
@@ -71,8 +72,8 @@ pub async fn handle_api_key_generation(context: Arc<AppContext>) {
         };
         NewApiKey {
             id: msg.id,
-            encrypted_api_key,
-            decrypted_api_key: api_key,
+            encrypted_api_key: encrypted_api_key.into(),
+            decrypted_api_key: api_key.into(),
         }
         .send_signal_to_dart();
     }
@@ -85,12 +86,12 @@ pub async fn handle_decrypt_request(context: Arc<AppContext>) {
         let Some(master_key) = master_key_or_log(&context) else {
             DecryptResponse {
                 id: msg.id,
-                decrypted_key: String::new(),
+                decrypted_key: secret::String::default(),
             }
             .send_signal_to_dart();
             continue;
         };
-        let decrypted_key = match master_key.decrypt(&msg.encrypted_key) {
+        let decrypted_key = match master_key.decrypt(msg.encrypted_key.as_str()) {
             Ok(key) => key,
             Err(e) => {
                 logger::error(&format!("Decryption failed: {}", e));
@@ -99,7 +100,7 @@ pub async fn handle_decrypt_request(context: Arc<AppContext>) {
         };
         DecryptResponse {
             id: msg.id,
-            decrypted_key,
+            decrypted_key: decrypted_key.into(),
         }
         .send_signal_to_dart();
     }
@@ -112,18 +113,18 @@ pub async fn handle_encrypt_request(context: Arc<AppContext>) {
         let Some(master_key) = master_key_or_log(&context) else {
             EncryptResponse {
                 id: msg.id,
-                encrypted_key: String::new(),
+                encrypted_key: secret::String::default(),
             }
             .send_signal_to_dart();
             continue;
         };
-        let encrypted_key = match master_key.encrypt(&msg.plain_key) {
+        let encrypted_key = match master_key.encrypt(msg.plain_key.as_str()) {
             Ok(encrypted) => encrypted,
             Err(e) => {
                 logger::error(&format!("Encryption failed: {}", e));
                 EncryptResponse {
                     id: msg.id,
-                    encrypted_key: String::new(),
+                    encrypted_key: secret::String::default(),
                 }
                 .send_signal_to_dart();
                 continue;
@@ -131,7 +132,7 @@ pub async fn handle_encrypt_request(context: Arc<AppContext>) {
         };
         EncryptResponse {
             id: msg.id,
-            encrypted_key,
+            encrypted_key: encrypted_key.into(),
         }
         .send_signal_to_dart();
     }

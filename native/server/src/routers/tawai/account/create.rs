@@ -41,7 +41,7 @@ pub async fn handle_create_account(
                     username: payload.username,
                     display_name: String::new(),
                     role: String::new(),
-                    api_key: String::new(),
+                    api_key: String::new().into(),
                 }),
             )
                 .into_response(),
@@ -54,7 +54,7 @@ pub async fn handle_create_account(
                     username: payload.username,
                     display_name: String::new(),
                     role: String::new(),
-                    api_key: String::new(),
+                    api_key: String::new().into(),
                 }),
             )
                 .into_response(),

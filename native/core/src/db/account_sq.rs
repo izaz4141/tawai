@@ -150,8 +150,8 @@ pub async fn get_user_by_username(
                 id,
                 username,
                 display_name,
-                password_hash,
-                api_key,
+                password_hash: password_hash.into(),
+                api_key: api_key.into(),
                 role,
                 created_at,
                 updated_at,
@@ -217,8 +217,8 @@ pub async fn get_user_by_id(
                 id,
                 username,
                 display_name,
-                password_hash,
-                api_key,
+                password_hash: password_hash.into(),
+                api_key: api_key.into(),
                 role,
                 created_at,
                 updated_at,
@@ -276,7 +276,7 @@ pub async fn get_all_users(pool: &SqlitePool) -> Result<Vec<UserListItem>> {
             username,
             display_name,
             role,
-            api_key: String::new(),
+            api_key: String::new().into(),
         })
         .collect())
 }
@@ -297,7 +297,7 @@ pub async fn get_all_users_with_keys(
             username,
             display_name,
             role,
-            api_key: master_key.decrypt(&api_key).unwrap_or(api_key),
+            api_key: master_key.decrypt(&api_key).unwrap_or(api_key).into(),
         })
         .collect())
 }

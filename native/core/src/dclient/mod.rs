@@ -123,8 +123,9 @@ impl DownloadClient {
                     .ok_or_else(|| anyhow::anyhow!("slskd_url not configured"))?;
                 let token = request
                     .token
-                    .clone()
-                    .filter(|s| !s.is_empty())
+                    .as_ref()
+                    .filter(|s| !s.expose().is_empty())
+                    .map(|s| s.expose().clone())
                     .or_else(|| {
                         get_path(&cfg.value, "integrations.slskd.api_key")
                             .and_then(|v| v.as_str())
@@ -148,8 +149,9 @@ impl DownloadClient {
                     .ok_or_else(|| anyhow::anyhow!("nadekodon_url not configured"))?;
                 let token = request
                     .token
-                    .clone()
-                    .filter(|s| !s.is_empty())
+                    .as_ref()
+                    .filter(|s| !s.expose().is_empty())
+                    .map(|s| s.expose().clone())
                     .or_else(|| {
                         get_path(&cfg.value, "integrations.nadekodon.api_key")
                             .and_then(|v| v.as_str())

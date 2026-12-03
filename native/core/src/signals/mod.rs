@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::utils::redacted::Redacted;
+
 pub mod account;
 pub mod crypt;
 pub mod discovery;
@@ -18,10 +20,11 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     #[schema(ignore)]
-    pub password_hash: String,
-    pub api_key: String,
+    pub password_hash: Redacted<String>,
+    #[schema(value_type = String)]
+    pub api_key: Redacted<String>,
     pub role: String,
     pub created_at: String,
     pub updated_at: String,

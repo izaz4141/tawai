@@ -317,7 +317,7 @@ impl AppContext {
                     acc["username"] = serde_json::Value::from(user.username.clone());
                     acc["display_name"] = serde_json::Value::from(user.display_name.clone());
                     acc["role"] = serde_json::Value::from(user.role.clone());
-                    acc["api_key"] = serde_json::Value::from(user.api_key.clone());
+                    acc["api_key"] = serde_json::Value::from(user.api_key.expose().clone());
                     found = Some(());
                     break;
                 }
@@ -331,7 +331,7 @@ impl AppContext {
                     "display_name": user.display_name,
                     "label": format!("{}@localhost", user.username),
                     "role": user.role,
-                    "api_key": user.api_key,
+                    "api_key": user.api_key.expose(),
                 }));
             }
         }

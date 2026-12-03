@@ -1,3 +1,4 @@
+use crate::secret;
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 use tawai_core::signals::discovery as core_disc;
@@ -112,10 +113,10 @@ pub struct GetLBRecommendationsResponse {
     pub error: Option<String>,
 }
 
-#[derive(Deserialize, DartSignal)]
+#[derive(Debug, Deserialize, DartSignal)]
 pub struct ValidateLBTokenRequest {
     pub id: String,
-    pub token: String,
+    pub token: secret::String,
 }
 
 #[derive(Serialize, RustSignal)]

@@ -25,7 +25,7 @@ pub async fn handle_generate_api(
         Err(_) => {
             return Json(ApiKeyResponse {
                 id: query.id,
-                api_key: String::new(),
+                api_key: String::new().into(),
             })
             .into_response();
         }
@@ -36,7 +36,7 @@ pub async fn handle_generate_api(
 
     Json(ApiKeyResponse {
         id: query.id,
-        api_key: new_key,
+        api_key: new_key.into(),
     })
     .into_response()
 }

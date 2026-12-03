@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 extern crate tawai_core as core;
+use crate::secret;
 use crate::signals::crypt::{Login, LoginResult, SignInStoredAccount, SignInStoredAccountResult};
 use core::db::account;
 use core::utils::config::get_path;
@@ -17,8 +18,8 @@ pub async fn handle_login(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
 
-        let success =
-            validate_password(&msg.rpass, &msg.ipass).unwrap_or(false) & (msg.iuser == msg.ruser);
+        let success = validate_password(msg.rpass.as_str(), msg.ipass.as_str()).unwrap_or(false)
+            & (msg.iuser == msg.ruser);
 
         let Some(mk) = master_key_or_log(&context) else {
             LoginResult {
@@ -135,10 +136,10 @@ fn failure(
         id,
         success: false,
         unauthorized,
-        access_token: String::new(),
-        csrf_token: String::new(),
+        access_token: secret::String::default(),
+        csrf_token: secret::String::default(),
         expires_in: 0,
-        refresh_token: String::new(),
+        refresh_token: secret::String::default(),
         refresh_expires_in: 0,
         user_id: account_id,
         username: String::new(),
@@ -215,10 +216,10 @@ pub async fn handle_sign_in_stored_account(context: Arc<AppContext>) {
             id: msg.id,
             success: true,
             unauthorized: false,
-            access_token: tokens.access_token,
-            csrf_token: tokens.csrf_token,
+            access_token: tokens.access_token.into(),
+            csrf_token: tokens.csrf_token.into(),
             expires_in: tokens.expires_in,
-            refresh_token: tokens.refresh_token,
+            refresh_token: tokens.refresh_token.into(),
             refresh_expires_in: tokens.refresh_expires_in,
             user_id: msg.account_id,
             username: account.username,

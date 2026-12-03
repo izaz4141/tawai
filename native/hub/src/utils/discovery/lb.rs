@@ -151,7 +151,7 @@ pub async fn handle_validate_lb_token(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
 
-        match listenbrainz::validate_token(context.client(), &msg.token).await {
+        match listenbrainz::validate_token(context.client(), msg.token.as_str()).await {
             Ok(v) => {
                 ValidateLBTokenResponse {
                     id: msg.id,
