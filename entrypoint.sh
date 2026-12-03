@@ -8,6 +8,7 @@ export TAWAI_SERVER_MASTER_KEY=${TAWAI_SERVER_MASTER_KEY:-}
 export TAWAI_TRUSTED_PROXY=${TAWAI_TRUSTED_PROXY:-}
 export TAWAI_FORWARDED_HEADER=${TAWAI_FORWARDED_HEADER:-}
 export TAWAI_DATABASE_URL=${TAWAI_DATABASE_URL:-}
+export TAWAI_LOG_LEVEL=${TAWAI_LOG_LEVEL:-info}
 
 # Rust treats an empty (but set) env var as a value, so unset these so the
 # server falls back to its defaults (SQLite DB path, optional AcoustID).

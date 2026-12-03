@@ -10,6 +10,8 @@ use tawai_core::utils::logger::{self, LogLevel};
 
 use crate::utils::redaction;
 
+const DEFAULT_SERVICE_NAME: &str = "tawai-server";
+
 const OTEL_ALIASES: &[(&str, &str)] = &[
     ("TAWAI_OTEL_SDK_DISABLED", "OTEL_SDK_DISABLED"),
     ("TAWAI_OTEL_SERVICE_NAME", "OTEL_SERVICE_NAME"),
@@ -169,12 +171,24 @@ pub fn apply_env_aliases() {
             std::env::set_var(otel_name, value);
         }
     }
+
+    let tawai_service_name = std::env::var("TAWAI_OTEL_SERVICE_NAME")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    if std::env::var_os("OTEL_SERVICE_NAME").is_none() && tawai_service_name.is_none() {
+        // SAFETY: see the alias loop above.
+        unsafe {
+            std::env::set_var("OTEL_SERVICE_NAME", DEFAULT_SERVICE_NAME);
+        }
+    }
 }
 
 const OTEL_ENV_TARGET: &str = "otel::setup::env";
 
-fn log_directives(level: LogLevel) -> String {
-    format!("{},{}=off", level.as_directive(), OTEL_ENV_TARGET)
+fn log_directives(filter: &str) -> String {
+    format!("{filter},{OTEL_ENV_TARGET}=off")
 }
 
 fn preset() -> TracingConfig {
@@ -185,9 +199,9 @@ fn preset() -> TracingConfig {
     }
 }
 
-fn build(level: LogLevel) -> Result<Guard, String> {
+fn build(filter: &str) -> Result<Guard, String> {
     preset()
-        .with_log_directives(log_directives(level))
+        .with_log_directives(log_directives(filter))
         .init_subscriber()
         .map_err(|e| e.to_string())
 }
@@ -195,21 +209,21 @@ fn build(level: LogLevel) -> Result<Guard, String> {
 fn build_console(level: LogLevel) -> Result<Guard, String> {
     preset()
         .with_otel(false)
-        .with_log_directives(log_directives(level))
+        .with_log_directives(log_directives(level.as_directive()))
         .init_subscriber()
         .map_err(|e| e.to_string())
 }
 
 pub fn init() -> (Guard, bool) {
-    let (level, invalid) = logger::log_level();
+    let filter = logger::log_filter();
 
-    let (guard, tracing_ready) = match build(level) {
+    let (guard, tracing_ready) = match build(&filter) {
         Ok(guard) => (guard, true),
         Err(error) => match build_console(LogLevel::Info) {
             Ok(guard) => {
                 logger::error(&format!(
-                    "tracing subscriber init failed; using console-only {}: {error}",
-                    level.as_directive()
+                    "invalid TAWAI_LOG_LEVEL value {filter}; using {}: {error}",
+                    LogLevel::Info.as_directive()
                 ));
                 (guard, true)
             }
@@ -222,13 +236,6 @@ pub fn init() -> (Guard, bool) {
         },
     };
 
-    if let Some(value) = invalid {
-        logger::error(&format!(
-            "invalid TAWAI_LOG_LEVEL value {value}; using {}",
-            level.as_directive()
-        ));
-    }
-
     (guard, tracing_ready)
 }
 
@@ -239,10 +246,18 @@ mod tests {
     #[test]
     fn log_directives_silences_otel_env_dump() {
         for level in [LogLevel::Debug, LogLevel::Trace, LogLevel::Info] {
-            let directives = log_directives(level);
+            let directives = log_directives(level.as_directive());
             assert!(directives.starts_with(level.as_directive()));
             assert!(directives.ends_with("otel::setup::env=off"));
         }
+    }
+
+    #[test]
+    fn log_directives_preserve_custom_filters() {
+        assert_eq!(
+            log_directives("tawai_core=debug,info"),
+            "tawai_core=debug,info,otel::setup::env=off"
+        );
     }
 
     #[test]

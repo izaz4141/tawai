@@ -49,25 +49,29 @@ binary is embedded inside Flutter via Rinf and runs in a separate thread.
    `initializeRust(assignRustSignal)` — this starts the hub crate's
    `#[tokio::main(flavor = "current_thread")]` function in a native thread.
 
-2. **Hub `main()`** (`native/hub/src/lib.rs:20`) starts immediately:
+2. **Hub `main()`** (`native/hub/src/lib.rs:10`) starts immediately:
    - Creates `AppContext` with a `reqwest::Client` and shutdown signal
-   - Spawns `database_manager` — waits for `InitDatabase` Rinf signal
-   - Spawns `server_listener` — waits for `StartServer` Rinf signal
-   - Spawns library list/handle signal listeners
-   - Spawns slskd search/download/cancel/poll signal listeners
-   - Spawns encryption/keygen signal handlers
+   - Spawns `handle_set_tawai_home` — waits for the `SetTawaiHome` Rinf signal
+   - Spawns `init_database_handler` — waits for the `InitDatabase` Rinf signal
+   - Spawns `start_server_listener` — waits for the `StartServer` Rinf signal
+   - Spawns `handle_init_config`, `handle_save_config` and
+     `handle_get_global_settings`
+   - Spawns the remaining library, playback, account, scan and security listeners
 
 3. **Dart continues** after `initializeRust`:
    - `APIService.init()` — starts polling for server status
-   - `SettingsManager.init()` — loads config from local filesystem
+   - `SettingsManager.init()` — loads the settings schema and UI state
    - `SystemService().init()` — system-level init
-   - Sends `InitDatabase(path: dbPath)` via Rinf signal → hub receives in
-     `utils/database.rs:start_database_manager` → calls
-     `AppContext::start_database_manager()` → creates `DatabaseManager`
-     (SQLite or PostgreSQL via `sqlx`)
-   - Sends `StartServer(...)` via Rinf signal → hub receives in
-     `utils/server.rs:start_server_listener` → builds axum `Router` →
-     starts HTTP server bound to localhost
+   - Sends `SetTawaiHome(id, path: configDir, deviceId)` → Rust resolves
+     `{path}/config/master.key` (creating it when missing and a device id is
+     available) and installs the key in `AppContext`
+   - Sends `InitDatabase(id)` → Rust opens `{TAWAI_HOME}/data/tawai.db`, or
+     `TAWAI_DATABASE_URL` when set
+   - Sends `InitConfig(id)` → Rust reads `{TAWAI_HOME}/config/config.toml`,
+     layers schema defaults → file → config-backed `TAWAI_*` variables, and
+     returns the document as JSON over Rinf
+   - Sends `StartServer(port)` → Rust builds the axum router and starts the
+     loopback HTTP server
 
 4. **Communication**: Dart ↔ Rust exclusively through Rinf signals
    (request/response paired by unique `id` string). All database access,
@@ -77,11 +81,12 @@ binary is embedded inside Flutter via Rinf and runs in a separate thread.
 ┌──────────────────────┐     Rinf signals      ┌──────────────────────┐
 │   Flutter / Dart     │ ◄────────────────────► │  Rust (hub crate)   │
 │                      │                        │                      │
-│  main()              │  InitDatabase           │  database_manager    │
-│  initializeRust()    │  StartServer            │  server_listener     │
-│  APIService.init()   │  ListTracks/Albums/…    │  library handlers    │
-│  SettingsManager     │  SlskdSearch/Download…  │  slskd handlers      │
-│  SystemService       │  Encrypt/Decrypt        │  crypto handlers     │
+│  main()              │  SetTawaiHome          │  master key          │
+│  initializeRust()    │  InitDatabase          │  database_handler    │
+│  APIService.init()   │  InitConfig            │  config handlers     │
+│  SettingsManager     │  StartServer           │  server_listener     │
+│  SystemService       │  ListTracks/Albums/…   │  library handlers    │
+│                      │  SlskdSearch/Download… │  slskd handlers      │
 └──────────────────────┘                        └──────────────────────┘
                                                          │
                                                          ▼
@@ -155,6 +160,11 @@ Domain logic library. No Rinf dependency — testable in isolation.
 Provides: `AppContext`, `DatabaseManager`, library queries, audio analysis,
 fingerprinting, slskd HTTP client, encryption, security utilities.
 
+The global settings file is `{TAWAI_HOME}/config/config.toml`, and
+`tawai_core::utils::config` is its only reader and writer. Flutter parses only
+the schema manifest (`assets/docs/settings_schema.toml`); the settings document
+itself crosses the Rinf bridge as JSON.
+
 ### `hub` (`native/hub`)
 Rinf bridge crate. Depends on `tawai-core` and `tawai-server`.
 Owns `#[tokio::main]` — the entry point for embedded Rust.
@@ -201,6 +211,25 @@ or JWT cookie. Rate-limited (30 req/s auth, 20 req/burst global).
 
 Direct Rust function calls. Same process, no serialization overhead.
 `AppContext` is shared via `Arc` between signal handlers and server routes.
+
+## Observability
+
+`tawai-server` installs a `tracing` subscriber and optionally exports OTLP
+traces; `hub` does not, so Rinf's stdout is unchanged. See the README's
+[Logging and tracing](README.md#logging-and-tracing) section for the variables.
+
+```sh
+cargo run -p tawai-server                        # JSON logs, no export
+TAWAI_LOG_LEVEL=tawai_core=debug,info cargo run -p tawai-server
+TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run -p tawai-server
+```
+
+Core logging goes through `tawai_core::utils::logger`, which forwards to
+`tracing` once a subscriber exists. Add new call sites with
+`logger::debug/info/warn/error` (they take `&str`); do not use `println!`.
+
+Secrets in DTOs are wrapped in `tawai_core::utils::redacted::Redacted<T>`: it
+serialises as the inner value and `Debug`-prints `Redacted(<redacted>)`.
 
 ## Deployment Modes
 

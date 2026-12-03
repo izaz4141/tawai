@@ -24,9 +24,17 @@ services:
       - TAWAI_SLSKD_API_KEY= # slskd API key
       - TAWAI_NADEKODON_URL= # Nadeko~don server URL
       - TAWAI_NADEKODON_API_KEY= # Nadeko~don API key
+      - TAWAI_LOG_LEVEL=info # tracing filter directives; RUST_LOG is ignored
+      # Observability (optional)
+      # - TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+      # - TAWAI_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      # - TAWAI_OTEL_SERVICE_NAME=tawai
+      # - TAWAI_OTEL_TRACES_SAMPLER=parentbased_traceidratio
+      # - TAWAI_OTEL_TRACES_SAMPLER_ARG=0.1
+      # - TAWAI_OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>
     volumes:
       - ./data/downloads:/home/tawai/downloads # Downloaded files storage
-      - ./data/config:/home/tawai/config # Application configuration (config.json, etc.)
-      - ./data/logs:/home/tawai/logs # Server logs
+      - ./data/config:/home/tawai/config # Global config: config.toml + master.key
+      - ./data/logs:/home/tawai/logs # Reserved; the server logs to stdout
       - ./data/db:/home/tawai/data # SQLite database (when TAWAI_DATABASE_URL is empty)
     restart: unless-stopped
