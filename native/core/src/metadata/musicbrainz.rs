@@ -45,6 +45,11 @@ async fn acoustid_throttle() {
     }
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.musicbrainz_request",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -> Result<T> {
     let mut last_err = None;
     for attempt in 0..MB_MAX_RETRIES {
@@ -52,12 +57,7 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match client
-            .get(url)
-            .header(header::USER_AGENT, MB_UA)
-            .send()
-            .await
-        {
+        let resp = match musicbrainz_get(client, url).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -106,9 +106,25 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
 }
 
 #[tracing::instrument(
+    name = "tawai.outbound.musicbrainz_request_attempt",
+    skip_all,
+    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+)]
+async fn musicbrainz_get(
+    client: &reqwest::Client,
+    url: &str,
+) -> reqwest::Result<reqwest::Response> {
+    client
+        .get(url)
+        .header(header::USER_AGENT, MB_UA)
+        .send()
+        .await
+}
+
+#[tracing::instrument(
     name = "tawai.outbound.acoustid_request",
     skip_all,
-    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
+    fields(otel.kind = "internal")
 )]
 async fn mb_post_form_json<T: DeserializeOwned>(
     client: &reqwest::Client,
@@ -121,13 +137,7 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match client
-            .post(url)
-            .header(header::USER_AGENT, MB_UA)
-            .form(form)
-            .send()
-            .await
-        {
+        let resp = match acoustid_post(client, url, form).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -168,6 +178,24 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             MB_MAX_RETRIES
         )
     }))
+}
+
+#[tracing::instrument(
+    name = "tawai.outbound.acoustid_request_attempt",
+    skip_all,
+    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
+)]
+async fn acoustid_post(
+    client: &reqwest::Client,
+    url: &str,
+    form: &[(&str, &str)],
+) -> reqwest::Result<reqwest::Response> {
+    client
+        .post(url)
+        .header(header::USER_AGENT, MB_UA)
+        .form(form)
+        .send()
+        .await
 }
 
 fn cover_url(release_id: &str) -> String {
@@ -393,7 +421,7 @@ pub async fn lookup_by_fingerprint(
 #[tracing::instrument(
     name = "tawai.outbound.lookup_by_query",
     skip_all,
-    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+    fields(otel.kind = "internal")
 )]
 pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MBSearchInfo> {
     let url = format!(
@@ -464,7 +492,7 @@ pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MB
 #[tracing::instrument(
     name = "tawai.outbound.fetch_release",
     skip_all,
-    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+    fields(otel.kind = "internal")
 )]
 pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result<ReleaseInfo> {
     let url = format!(
@@ -614,7 +642,7 @@ pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result
 #[tracing::instrument(
     name = "tawai.outbound.fetch_recording",
     skip_all,
-    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+    fields(otel.kind = "internal")
 )]
 pub async fn fetch_recording(client: &reqwest::Client, mbid: &str) -> Result<RecordingInfo> {
     let url = format!(
