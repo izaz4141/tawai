@@ -111,7 +111,7 @@ impl DownloadClient {
             DownloadClient::Nadekodon(c) => c.pause(id).await,
             DownloadClient::Slskd(_) => Err(anyhow::anyhow!("slskd does not support pause")),
         };
-        self.record("pause", &result, true);
+        self.record("pause", &result, matches!(self, Self::Slskd(_)));
         result
     }
 
@@ -125,7 +125,7 @@ impl DownloadClient {
             DownloadClient::Nadekodon(c) => c.resume(id).await,
             DownloadClient::Slskd(_) => Err(anyhow::anyhow!("slskd does not support resume")),
         };
-        self.record("resume", &result, true);
+        self.record("resume", &result, matches!(self, Self::Slskd(_)));
         result
     }
 
@@ -153,7 +153,7 @@ impl DownloadClient {
             DownloadClient::Nadekodon(c) => c.delete(id, delete_file).await,
             DownloadClient::Slskd(_) => Err(anyhow::anyhow!("slskd does not support delete")),
         };
-        self.record("delete", &result, true);
+        self.record("delete", &result, matches!(self, Self::Slskd(_)));
         result
     }
 
@@ -198,56 +198,56 @@ impl DownloadClient {
         let backend = request_backend(request.source_type.as_str());
         let result = match request.source_type.as_str() {
             "slskd" => {
-                let url = request
-                    .url
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        get_path(&cfg.value, "integrations.slskd.url")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("slskd_url not configured"))?;
-                let token = request
-                    .token
-                    .as_ref()
-                    .filter(|s| !s.expose().is_empty())
-                    .map(|s| s.expose().clone())
-                    .or_else(|| {
-                        get_path(&cfg.value, "integrations.slskd.api_key")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or_default();
-                slskd::SlskdClient::new(url, token, http.clone())
-                    .test_connection()
-                    .await
+                let url = request.url.clone().filter(|s| !s.is_empty()).or_else(|| {
+                    get_path(&cfg.value, "integrations.slskd.url")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                });
+                match url {
+                    Some(url) => {
+                        let token = request
+                            .token
+                            .as_ref()
+                            .filter(|s| !s.expose().is_empty())
+                            .map(|s| s.expose().clone())
+                            .or_else(|| {
+                                get_path(&cfg.value, "integrations.slskd.api_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                            })
+                            .unwrap_or_default();
+                        slskd::SlskdClient::new(url, token, http.clone())
+                            .test_connection()
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!("slskd_url not configured")),
+                }
             }
             "nadekodon" => {
-                let url = request
-                    .url
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        get_path(&cfg.value, "integrations.nadekodon.url")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("nadekodon_url not configured"))?;
-                let token = request
-                    .token
-                    .as_ref()
-                    .filter(|s| !s.expose().is_empty())
-                    .map(|s| s.expose().clone())
-                    .or_else(|| {
-                        get_path(&cfg.value, "integrations.nadekodon.api_key")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or_default();
-                nadekodon::NadekodonClient::new(url, token, http.clone())
-                    .test_connection()
-                    .await
+                let url = request.url.clone().filter(|s| !s.is_empty()).or_else(|| {
+                    get_path(&cfg.value, "integrations.nadekodon.url")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                });
+                match url {
+                    Some(url) => {
+                        let token = request
+                            .token
+                            .as_ref()
+                            .filter(|s| !s.expose().is_empty())
+                            .map(|s| s.expose().clone())
+                            .or_else(|| {
+                                get_path(&cfg.value, "integrations.nadekodon.api_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                            })
+                            .unwrap_or_default();
+                        nadekodon::NadekodonClient::new(url, token, http.clone())
+                            .test_connection()
+                            .await
+                    }
+                    None => Err(anyhow::anyhow!("nadekodon_url not configured")),
+                }
             }
             _ => Err(anyhow::anyhow!(
                 "unknown download source type: {}",
@@ -273,7 +273,7 @@ impl DownloadClient {
             DownloadClient::Nadekodon(c) => c.get_info(url).await,
             DownloadClient::Slskd(_) => Err(anyhow::anyhow!("slskd does not support get_info")),
         };
-        self.record("get_info", &result, true);
+        self.record("get_info", &result, matches!(self, Self::Slskd(_)));
         result
     }
 }

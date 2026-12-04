@@ -4,7 +4,7 @@ use init_tracing_opentelemetry::resource::DetectResource;
 use opentelemetry_otlp::MetricExporter;
 use tawai_core::utils::logger;
 
-use crate::utils::observability::{exporter_is_none, has_otlp_endpoint, sdk_disabled};
+use crate::utils::observability::{exporter_is_none, has_metrics_endpoint, sdk_disabled};
 
 enum Transport {
     Http,
@@ -12,7 +12,7 @@ enum Transport {
 }
 
 fn enabled() -> bool {
-    has_otlp_endpoint() && !exporter_is_none("OTEL_METRICS_EXPORTER")
+    has_metrics_endpoint() && !exporter_is_none("OTEL_METRICS_EXPORTER")
 }
 
 fn transport() -> Option<Transport> {

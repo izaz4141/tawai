@@ -246,7 +246,7 @@ fn format_acoustid_date(date: AcoustIdDate) -> Option<String> {
 #[tracing::instrument(
     name = "tawai.outbound.lookup_by_fingerprint",
     skip_all,
-    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
 )]
 pub async fn lookup_by_fingerprint(
     client: &reqwest::Client,

@@ -233,6 +233,11 @@ impl SourceParser {
         urls: &[String],
         master_key: &KeyBytes,
     ) -> Result<Vec<EnumeratedTrack>> {
+        let outbound = match self {
+            SourceParser::Jellyfin(_) => true,
+            SourceParser::Tawai(_) => urls.iter().any(|url| url.starts_with("tawai://")),
+            SourceParser::Local | SourceParser::Recommendation(_) => false,
+        };
         let result = match self {
             SourceParser::Local => local::enumerate_paths(url).map(path_only_tracks),
             SourceParser::Jellyfin(p) => p.enumerate_paths(url).await.map(path_only_tracks),
@@ -243,7 +248,9 @@ impl SourceParser {
                     .map(path_only_tracks)
             }
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 
@@ -258,13 +265,16 @@ impl SourceParser {
         urls: &[String],
         paths: &[String],
     ) -> Result<Vec<ParsedTrack>> {
+        let outbound = matches!(self, SourceParser::Jellyfin(_));
         let result = match self {
             SourceParser::Local => local::scan_paths(url, paths),
             SourceParser::Jellyfin(p) => p.scan_paths(url, paths).await,
             SourceParser::Tawai(p) => p.scan_paths(url, urls, paths).await,
             SourceParser::Recommendation(_) => Ok(vec![]),
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 
@@ -283,7 +293,7 @@ impl SourceParser {
         own_rows: &[(String, String)],
         foreign_ids: &HashSet<String>,
     ) -> Result<ScanDiff> {
-        let result = match self {
+        match self {
             SourceParser::Local | SourceParser::Jellyfin(_) => {
                 let enumerated: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
                 let db_paths: HashSet<String> =
@@ -295,9 +305,7 @@ impl SourceParser {
                 // Synced, not scanned: nothing to diff.
                 Ok(ScanDiff::default())
             }
-        };
-        metrics::record_outbound(self.kind(), result.is_ok());
-        result
+        }
     }
 
     pub async fn scan_file(
@@ -332,6 +340,11 @@ impl SourceParser {
         client: &reqwest::Client,
         cfg: Option<&AppConfig>,
     ) -> Result<(String, Vec<(String, String)>)> {
+        let outbound = match self {
+            SourceParser::Local => false,
+            SourceParser::Tawai(_) => !Path::new(file_path).is_file(),
+            SourceParser::Jellyfin(_) | SourceParser::Recommendation(_) => true,
+        };
         let result = match self {
             SourceParser::Local => Ok((file_path.to_string(), vec![])),
             SourceParser::Jellyfin(p) => p.resolve_stream_url(file_path, url).await,
@@ -343,7 +356,9 @@ impl SourceParser {
                 recommendation::resolve_stream_url(pool, file_path, client, cfg).await
             }
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 
@@ -364,13 +379,17 @@ impl SourceParser {
         urls: &[String],
         mirror_remote: bool,
     ) -> Result<()> {
+        let outbound =
+            mirror_remote && matches!(self, SourceParser::Jellyfin(_) | SourceParser::Tawai(_));
         let result = match self {
             SourceParser::Local => local::delete_file(file_path),
             SourceParser::Jellyfin(p) => p.delete(file_path, url, mirror_remote).await,
             SourceParser::Tawai(p) => p.delete(pool, file_path, url, urls, mirror_remote).await,
             SourceParser::Recommendation(_) => recommendation::delete(pool, file_path).await,
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 
@@ -391,6 +410,7 @@ impl SourceParser {
         master_key: &KeyBytes,
         context: Weak<AppContext>,
     ) -> Result<String> {
+        let outbound = matches!(self, SourceParser::Recommendation(_));
         let result = match self {
             SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => {
                 anyhow::bail!("download not supported for this source type")
@@ -402,7 +422,9 @@ impl SourceParser {
                 .await
             }
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 
@@ -419,13 +441,16 @@ impl SourceParser {
         token: &str,
         user_name: &str,
     ) -> Result<(u32, u32)> {
+        let outbound = matches!(self, SourceParser::Recommendation(_));
         let result = match self {
             SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => Ok((0, 0)),
             SourceParser::Recommendation(rec) => {
                 recommendation::sync(pool, rec, source_id, client, token, user_name).await
             }
         };
-        metrics::record_outbound(self.kind(), result.is_ok());
+        if outbound {
+            metrics::record_outbound(self.kind(), result.is_ok());
+        }
         result
     }
 }

@@ -243,6 +243,15 @@ pub(crate) fn has_otlp_endpoint() -> bool {
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+pub(crate) fn has_metrics_endpoint() -> bool {
+    [
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 pub(crate) fn exporter_is_none(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|value| {
         value
