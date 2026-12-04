@@ -57,7 +57,7 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match musicbrainz_get(client, url).await {
+        let (status, body_text) = match musicbrainz_request(client, url).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -69,9 +69,8 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             }
         };
 
-        let status = resp.status();
         if status.is_success() {
-            match resp.json().await {
+            match serde_json::from_str(&body_text) {
                 Ok(body) => return Ok(body),
                 Err(e) => {
                     last_err = Some(anyhow::anyhow!(
@@ -84,7 +83,6 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             }
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             last_err = Some(anyhow::anyhow!(
                 "MusicBrainz API returned {}: {}",
@@ -105,20 +103,37 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
     }))
 }
 
+fn record_response_status(status: reqwest::StatusCode) {
+    let span = tracing::Span::current();
+    span.record("http.response.status_code", i64::from(status.as_u16()));
+    if !status.is_success() {
+        span.record("otel.status_code", "error");
+    }
+}
+
 #[tracing::instrument(
     name = "tawai.outbound.musicbrainz_request_attempt",
     skip_all,
-    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+    fields(
+        tawai.outbound.service = "musicbrainz",
+        otel.kind = "client",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty
+    )
 )]
-async fn musicbrainz_get(
+async fn musicbrainz_request(
     client: &reqwest::Client,
     url: &str,
-) -> reqwest::Result<reqwest::Response> {
-    client
+) -> reqwest::Result<(reqwest::StatusCode, String)> {
+    let resp = client
         .get(url)
         .header(header::USER_AGENT, MB_UA)
         .send()
-        .await
+        .await?;
+    let status = resp.status();
+    record_response_status(status);
+    let body = resp.text().await?;
+    Ok((status, body))
 }
 
 #[tracing::instrument(
@@ -137,7 +152,7 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match acoustid_post(client, url, form).await {
+        let (status, body_text) = match acoustid_request(client, url, form).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -148,9 +163,8 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             }
         };
 
-        let status = resp.status();
         if status.is_success() {
-            match resp.json().await {
+            match serde_json::from_str(&body_text) {
                 Ok(body) => return Ok(body),
                 Err(e) => {
                     last_err = Some(anyhow::anyhow!("Failed to parse AcoustID response: {}", e));
@@ -159,7 +173,6 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             }
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             last_err = Some(anyhow::anyhow!(
                 "AcoustID API returned {}: {}",
@@ -183,19 +196,28 @@ async fn mb_post_form_json<T: DeserializeOwned>(
 #[tracing::instrument(
     name = "tawai.outbound.acoustid_request_attempt",
     skip_all,
-    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
+    fields(
+        tawai.outbound.service = "acoustid",
+        otel.kind = "client",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty
+    )
 )]
-async fn acoustid_post(
+async fn acoustid_request(
     client: &reqwest::Client,
     url: &str,
     form: &[(&str, &str)],
-) -> reqwest::Result<reqwest::Response> {
-    client
+) -> reqwest::Result<(reqwest::StatusCode, String)> {
+    let resp = client
         .post(url)
         .header(header::USER_AGENT, MB_UA)
         .form(form)
         .send()
-        .await
+        .await?;
+    let status = resp.status();
+    record_response_status(status);
+    let body = resp.text().await?;
+    Ok((status, body))
 }
 
 fn cover_url(release_id: &str) -> String {
