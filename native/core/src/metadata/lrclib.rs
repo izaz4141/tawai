@@ -16,6 +16,11 @@ struct LrclibTrack {
     synced_lyrics: Option<String>,
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.get_lyrics",
+    skip_all,
+    fields(tawai.outbound.service = "lrclib", otel.kind = "client")
+)]
 pub async fn get_lyrics(
     client: &reqwest::Client,
     title: &str,
@@ -55,6 +60,11 @@ pub async fn get_lyrics(
     Ok(convert_track(track, prefer_sync))
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.search_lyrics",
+    skip_all,
+    fields(tawai.outbound.service = "lrclib", otel.kind = "client")
+)]
 pub async fn search_lyrics(
     client: &reqwest::Client,
     query: &str,

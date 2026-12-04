@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::{Notify, OnceCell, RwLock, watch};
+use tracing::Instrument;
 
 use crate::audio;
 use crate::db::{account, database::DatabaseManager, library_source, user_settings};
@@ -513,79 +514,84 @@ impl AppContext {
                 let cb = on_progress.clone();
                 let db_inner = db.clone();
 
-                tokio::spawn(async move {
-                    let pool = db_inner.pool();
-                    let (tx, mut rx) = watch::channel(ScanProgress::default());
-                    let inner_ctx2 = inner_ctx.clone();
+                tokio::spawn(
+                    async move {
+                        let pool = db_inner.pool();
+                        let (tx, mut rx) = watch::channel(ScanProgress::default());
+                        let inner_ctx2 = inner_ctx.clone();
 
-                    tokio::spawn(async move {
-                        while rx.changed().await.is_ok() {
-                            let p = rx.borrow_and_update().clone();
-                            *inner_ctx2.scan_progress.write().await = Some(p.clone());
-                            cb(p);
+                        tokio::spawn(async move {
+                            while rx.changed().await.is_ok() {
+                                let p = rx.borrow_and_update().clone();
+                                *inner_ctx2.scan_progress.write().await = Some(p.clone());
+                                cb(p);
+                            }
+                        });
+
+                        let mk_scan = match inner_ctx.master_key_bytes() {
+                            Ok(key) => key,
+                            Err(e) => {
+                                logger::error(&format!(
+                                    "Master key unavailable; skipping scan: {e}"
+                                ));
+                                inner_ctx.scan_running.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        };
+                        let result = audio::scan::run_scan(
+                            &pool,
+                            client,
+                            &sources2,
+                            false,
+                            Some(tx),
+                            &mk_scan,
+                            None,
+                            Arc::downgrade(&inner_ctx),
+                        )
+                        .await;
+
+                        *inner_ctx.scan_progress.write().await = Some(ScanProgress {
+                            complete: true,
+                            tracks_found: result.tracks_found,
+                            new_tracks: result.new_tracks,
+                            duplicates: result.duplicates,
+                            deleted: result.deleted,
+                            error: result.error.clone(),
+                            ..Default::default()
+                        });
+
+                        inner_ctx.scan_running.store(false, Ordering::SeqCst);
+
+                        // Sync stale recommendation sources for all users
+                        if let Ok(users) = account::get_all_users(pool).await {
+                            for user in &users {
+                                let included = user_settings::get_user_setting(
+                                    pool,
+                                    &user.id,
+                                    "included_recommendations",
+                                    &mk_scan,
+                                )
+                                .await
+                                .unwrap_or_default();
+                                let _ = sync_recs(SyncRecsParams {
+                                    pool,
+                                    client: &sync_client,
+                                    master_key: &mk_scan,
+                                    user_id: &user.id,
+                                    included_keys: &included,
+                                    context: Arc::downgrade(&inner_ctx),
+                                })
+                                .await;
+                            }
                         }
-                    });
 
-                    let mk_scan = match inner_ctx.master_key_bytes() {
-                        Ok(key) => key,
-                        Err(e) => {
-                            logger::error(&format!("Master key unavailable; skipping scan: {e}"));
-                            inner_ctx.scan_running.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                    };
-                    let result = audio::scan::run_scan(
-                        &pool,
-                        client,
-                        &sources2,
-                        false,
-                        Some(tx),
-                        &mk_scan,
-                        None,
-                        Arc::downgrade(&inner_ctx),
-                    )
-                    .await;
-
-                    *inner_ctx.scan_progress.write().await = Some(ScanProgress {
-                        complete: true,
-                        tracks_found: result.tracks_found,
-                        new_tracks: result.new_tracks,
-                        duplicates: result.duplicates,
-                        deleted: result.deleted,
-                        error: result.error.clone(),
-                        ..Default::default()
-                    });
-
-                    inner_ctx.scan_running.store(false, Ordering::SeqCst);
-
-                    // Sync stale recommendation sources for all users
-                    if let Ok(users) = account::get_all_users(pool).await {
-                        for user in &users {
-                            let included = user_settings::get_user_setting(
-                                pool,
-                                &user.id,
-                                "included_recommendations",
-                                &mk_scan,
-                            )
-                            .await
-                            .unwrap_or_default();
-                            let _ = sync_recs(SyncRecsParams {
-                                pool,
-                                client: &sync_client,
-                                master_key: &mk_scan,
-                                user_id: &user.id,
-                                included_keys: &included,
-                                context: Arc::downgrade(&inner_ctx),
-                            })
-                            .await;
-                        }
+                        logger::info(&format!(
+                            "Periodic scan complete: {} found, {} new, {} deleted",
+                            result.tracks_found, result.new_tracks, result.deleted,
+                        ));
                     }
-
-                    logger::info(&format!(
-                        "Periodic scan complete: {} found, {} new, {} deleted",
-                        result.tracks_found, result.new_tracks, result.deleted,
-                    ));
-                });
+                    .instrument(tracing::info_span!("tawai.job.periodic_scan")),
+                );
             }
         })
     }

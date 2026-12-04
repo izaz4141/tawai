@@ -18,6 +18,7 @@ use crate::audio::tags::AudioTag;
 use crate::db::database::DatabasePool;
 use crate::utils::config::AppConfig;
 use crate::utils::master_key::KeyBytes;
+use crate::utils::metrics;
 
 #[derive(Debug, Clone)]
 pub struct ParsedTrack {
@@ -211,6 +212,20 @@ pub enum SourceParser {
 }
 
 impl SourceParser {
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Jellyfin(_) => "jellyfin",
+            Self::Tawai(_) => "tawai",
+            Self::Recommendation(_) => "recommendation",
+        }
+    }
+
+    #[tracing::instrument(
+        name = "tawai.outbound.enumerate_tracks",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn enumerate_tracks(
         &self,
         pool: &DatabasePool,
@@ -218,7 +233,7 @@ impl SourceParser {
         urls: &[String],
         master_key: &KeyBytes,
     ) -> Result<Vec<EnumeratedTrack>> {
-        match self {
+        let result = match self {
             SourceParser::Local => local::enumerate_paths(url).map(path_only_tracks),
             SourceParser::Jellyfin(p) => p.enumerate_paths(url).await.map(path_only_tracks),
             SourceParser::Tawai(p) => p.enumerate_tracks(url, urls).await,
@@ -227,34 +242,48 @@ impl SourceParser {
                     .await
                     .map(path_only_tracks)
             }
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
+    #[tracing::instrument(
+        name = "tawai.outbound.scan_paths",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn scan_paths(
         &self,
         url: &str,
         urls: &[String],
         paths: &[String],
     ) -> Result<Vec<ParsedTrack>> {
-        match self {
+        let result = match self {
             SourceParser::Local => local::scan_paths(url, paths),
             SourceParser::Jellyfin(p) => p.scan_paths(url, paths).await,
             SourceParser::Tawai(p) => p.scan_paths(url, urls, paths).await,
             SourceParser::Recommendation(_) => Ok(vec![]),
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
     /// Compute this source's scan delta. `own_rows` are this source's
     /// `(track id, file path)` rows; `foreign_ids` are ids owned by other
     /// sources and must never be claimed. Detection is id-first where the
     /// parser supplies ids (tawai) and scoped to `own_rows` otherwise.
+    #[tracing::instrument(
+        name = "tawai.outbound.detect_difference",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn detect_difference(
         &self,
         entries: &[EnumeratedTrack],
         own_rows: &[(String, String)],
         foreign_ids: &HashSet<String>,
     ) -> Result<ScanDiff> {
-        match self {
+        let result = match self {
             SourceParser::Local | SourceParser::Jellyfin(_) => {
                 let enumerated: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
                 let db_paths: HashSet<String> =
@@ -266,7 +295,9 @@ impl SourceParser {
                 // Synced, not scanned: nothing to diff.
                 Ok(ScanDiff::default())
             }
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
     pub async fn scan_file(
@@ -287,6 +318,11 @@ impl SourceParser {
         }
     }
 
+    #[tracing::instrument(
+        name = "tawai.outbound.resolve_stream_url",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn resolve_stream_url(
         &self,
         pool: &DatabasePool,
@@ -296,7 +332,7 @@ impl SourceParser {
         client: &reqwest::Client,
         cfg: Option<&AppConfig>,
     ) -> Result<(String, Vec<(String, String)>)> {
-        match self {
+        let result = match self {
             SourceParser::Local => Ok((file_path.to_string(), vec![])),
             SourceParser::Jellyfin(p) => p.resolve_stream_url(file_path, url).await,
             SourceParser::Tawai(p) => {
@@ -306,13 +342,20 @@ impl SourceParser {
             SourceParser::Recommendation(_) => {
                 recommendation::resolve_stream_url(pool, file_path, client, cfg).await
             }
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
     /// Delete a track's materials. `mirror_remote` controls whether the delete
     /// is propagated back to the source's remote server: user-initiated deletes
     /// mirror (`true`), while automated scan-time duplicate cleanup must only
     /// touch local state (`false`) so it can never destroy a shared remote copy.
+    #[tracing::instrument(
+        name = "tawai.outbound.delete",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn delete(
         &self,
         pool: &DatabasePool,
@@ -321,14 +364,21 @@ impl SourceParser {
         urls: &[String],
         mirror_remote: bool,
     ) -> Result<()> {
-        match self {
+        let result = match self {
             SourceParser::Local => local::delete_file(file_path),
             SourceParser::Jellyfin(p) => p.delete(file_path, url, mirror_remote).await,
             SourceParser::Tawai(p) => p.delete(pool, file_path, url, urls, mirror_remote).await,
             SourceParser::Recommendation(_) => recommendation::delete(pool, file_path).await,
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
+    #[tracing::instrument(
+        name = "tawai.outbound.download",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn download(
         &self,
         pool: &DatabasePool,
@@ -341,7 +391,7 @@ impl SourceParser {
         master_key: &KeyBytes,
         context: Weak<AppContext>,
     ) -> Result<String> {
-        match self {
+        let result = match self {
             SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => {
                 anyhow::bail!("download not supported for this source type")
             }
@@ -351,9 +401,16 @@ impl SourceParser {
                 )
                 .await
             }
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 
+    #[tracing::instrument(
+        name = "tawai.outbound.sync",
+        skip_all,
+        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
+    )]
     pub async fn sync(
         &self,
         pool: &DatabasePool,
@@ -362,12 +419,14 @@ impl SourceParser {
         token: &str,
         user_name: &str,
     ) -> Result<(u32, u32)> {
-        match self {
+        let result = match self {
             SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => Ok((0, 0)),
             SourceParser::Recommendation(rec) => {
                 recommendation::sync(pool, rec, source_id, client, token, user_name).await
             }
-        }
+        };
+        metrics::record_outbound(self.kind(), result.is_ok());
+        result
     }
 }
 

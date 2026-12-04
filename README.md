@@ -212,7 +212,51 @@ which takes precedence): `TAWAI_OTEL_SDK_DISABLED`,
 `TAWAI_OTEL_EXPORTER_OTLP_HEADERS`,
 `TAWAI_OTEL_EXPORTER_OTLP_TRACES_HEADERS`,
 `TAWAI_OTEL_EXPORTER_OTLP_INSECURE`,
-`TAWAI_OTEL_EXPORTER_OTLP_CERTIFICATE`.
+`TAWAI_OTEL_EXPORTER_OTLP_CERTIFICATE`,
+`TAWAI_OTEL_METRICS_EXPORTER`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_HEADERS`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_INSECURE`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_COMPRESSION`,
+`TAWAI_OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`,
+`TAWAI_OTEL_METRIC_EXPORT_INTERVAL`, `TAWAI_OTEL_RESOURCE_ATTRIBUTES`.
+
+Traces now have depth: a request span contains `db.*` child spans for every
+database dispatcher it calls and `tawai.outbound.*` client spans for
+MusicBrainz, ListenBrainz, LRCLIB, and the source/download facades. Periodic
+scans run as their own root `tawai.job.library_scan` spans, so their log lines
+carry a `trace_id`.
+
+### Metrics
+
+Metrics use their own OTLP pipeline and are enabled only when a metrics
+endpoint (or the generic OTLP endpoint) is configured and
+`TAWAI_OTEL_METRICS_EXPORTER` is not `none`. They are independent of trace
+sampling and of `TAWAI_OTEL_TRACES_EXPORTER`, so a server with only traces
+configured exports no metrics unless you add `TAWAI_OTEL_EXPORTER_OTLP_ENDPOINT`
+or `TAWAI_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
+
+Instruments:
+
+| Instrument | Type | Labels |
+| --- | --- | --- |
+| `http.server.request.duration` | histogram (s) | `http.request.method`, `http.route`, `http.response.status_code` |
+| `http.server.active_requests` | up-down counter | `http.request.method`, `http.route` |
+| `tawai.library.scan.duration` | histogram (s) | `tawai.scan.force`, `tawai.scan.outcome` |
+| `tawai.library.scan.tracks` | histogram (`{track}`) | `tawai.scan.outcome` |
+| `tawai.download.operations` | counter | `tawai.download.backend`, `tawai.download.operation`, `error.type` |
+| `tawai.outbound.requests` | counter | `tawai.outbound.service`, `error.type` |
+
+`http.route` is the router template (`/api/tawai/library/albums/{id}`), never a
+raw path, so cardinality stays bounded. Health checks and API docs are excluded
+from metrics the same way they are excluded from spans.
+
+`TAWAI_OTEL_METRIC_EXPORT_INTERVAL` sets the export period in milliseconds
+(default `60000`). `TAWAI_OTEL_METRICS_EXPORTER=none` keeps traces and stops
+metric export.
 
 ## Contributing
 

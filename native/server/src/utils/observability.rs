@@ -1,12 +1,15 @@
 use axum::{
     body::Body,
-    extract::Request,
+    extract::{MatchedPath, Request},
     http::uri::{PathAndQuery, Uri},
     middleware::Next,
     response::Response,
 };
+use init_tracing_opentelemetry::opentelemetry_sdk::metrics::SdkMeterProvider;
+use init_tracing_opentelemetry::resource::DetectResource;
 use init_tracing_opentelemetry::{Guard, TracingConfig};
 use tawai_core::utils::logger::{self, LogLevel};
+use tawai_core::utils::metrics;
 
 use crate::utils::redaction;
 
@@ -51,6 +54,44 @@ const OTEL_ALIASES: &[(&str, &str)] = &[
         "TAWAI_OTEL_EXPORTER_OTLP_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_CERTIFICATE",
     ),
+    ("TAWAI_OTEL_METRICS_EXPORTER", "OTEL_METRICS_EXPORTER"),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_INSECURE",
+        "OTEL_EXPORTER_OTLP_METRICS_INSECURE",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+        "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+        "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+    ),
+    (
+        "TAWAI_OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+    ),
+    (
+        "TAWAI_OTEL_METRIC_EXPORT_INTERVAL",
+        "OTEL_METRIC_EXPORT_INTERVAL",
+    ),
+    ("TAWAI_OTEL_RESOURCE_ATTRIBUTES", "OTEL_RESOURCE_ATTRIBUTES"),
 ];
 
 pub const EXCLUDED_PATHS: &[&str] = &["/api/openapi.json"];
@@ -109,7 +150,7 @@ pub async fn restore_request_uri(mut req: Request<Body>, next: Next) -> Response
 }
 
 /// Logs one event per non-excluded request with exactly `method`, `path`,
-/// `status`, and `duration_ms`.
+/// `status`, and `duration_ms`, and records the RED metrics for it.
 ///
 /// `duration_ms` is the time to response headers: `next.run` resolves once the
 /// response is produced, while a streaming body is polled by hyper afterward.
@@ -117,17 +158,22 @@ pub async fn restore_request_uri(mut req: Request<Body>, next: Next) -> Response
 pub async fn access_log(req: Request<Body>, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let route = req.extensions().get::<MatchedPath>().map_or_else(
+        || "unmatched".to_owned(),
+        |matched| matched.as_str().to_owned(),
+    );
+    let excluded = is_excluded(&path);
     let started = std::time::Instant::now();
 
+    let active = (!excluded).then(|| metrics::ActiveRequest::start(method.as_str(), &route));
     let response = next.run(req).await;
+    let elapsed = started.elapsed().as_secs_f64();
+    let status = response.status().as_u16();
 
-    if !is_excluded(&path) {
-        logger::access(
-            method.as_str(),
-            &path,
-            response.status().as_u16(),
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
+    if !excluded {
+        drop(active);
+        metrics::record_http_request(method.as_str(), &route, status, elapsed);
+        logger::access(method.as_str(), &path, status, elapsed * 1000.0);
     }
 
     response
@@ -178,6 +224,37 @@ pub fn apply_env_aliases() {
             std::env::set_var("OTEL_SERVICE_NAME", DEFAULT_SERVICE_NAME);
         }
     }
+
+    if !has_otlp_endpoint() && std::env::var_os("OTEL_TRACES_EXPORTER").is_none() {
+        // SAFETY: see the alias loop above.
+        unsafe {
+            std::env::set_var("OTEL_TRACES_EXPORTER", "none");
+        }
+    }
+}
+
+pub(crate) fn has_otlp_endpoint() -> bool {
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+pub(crate) fn exporter_is_none(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("none"))
+    })
+}
+
+pub(crate) fn sdk_disabled() -> bool {
+    std::env::var("OTEL_SDK_DISABLED")
+        .ok()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn env_var_is_set(name: &str) -> bool {
@@ -211,11 +288,16 @@ fn log_directives(filter: &str) -> Result<String, String> {
 }
 
 fn preset() -> TracingConfig {
-    if cfg!(debug_assertions) {
+    let base = if cfg!(debug_assertions) {
         TracingConfig::development()
     } else {
         TracingConfig::production()
-    }
+    };
+
+    base.with_otel_tracer_name(DEFAULT_SERVICE_NAME)
+        .with_resource_config(
+            DetectResource::default().with_fallback_service_version(env!("CARGO_PKG_VERSION")),
+        )
 }
 
 fn build(directives: &str) -> Result<Guard, String> {
@@ -264,6 +346,12 @@ pub fn init() -> (Guard, bool) {
             }
         },
     }
+}
+
+/// Installs the OTLP meter provider once the tracing subscriber exists, so
+/// exporter warnings go through the normal JSON pipeline.
+pub fn init_metrics() -> Option<SdkMeterProvider> {
+    crate::utils::metrics::init()
 }
 
 #[cfg(test)]

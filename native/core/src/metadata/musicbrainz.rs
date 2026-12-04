@@ -243,6 +243,11 @@ fn format_acoustid_date(date: AcoustIdDate) -> Option<String> {
 
 /// Look up a Chromaprint fingerprint via the AcoustID API.
 /// Returns a RecordingInfo with the top recording, its artist, and releases.
+#[tracing::instrument(
+    name = "tawai.outbound.lookup_by_fingerprint",
+    skip_all,
+    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+)]
 pub async fn lookup_by_fingerprint(
     client: &reqwest::Client,
     fingerprint: &str,
@@ -371,6 +376,11 @@ pub async fn lookup_by_fingerprint(
 
 /// Search MusicBrainz by text query.
 /// Returns MBSearchInfo with recordings, scores, and full release data.
+#[tracing::instrument(
+    name = "tawai.outbound.lookup_by_query",
+    skip_all,
+    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+)]
 pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MBSearchInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/?query={} AND video:false&fmt=json&limit=15",
@@ -437,6 +447,11 @@ pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MB
 }
 
 /// Fetch a release by MusicBrainz ID, including its tracks.
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_release",
+    skip_all,
+    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+)]
 pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result<ReleaseInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/release/{release_id}?inc=recordings+artist-credits+labels+media+release-groups+isrcs+genres&fmt=json"
@@ -582,6 +597,11 @@ pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result
 }
 
 /// Fetch a recording by MusicBrainz MBID along with its releases.
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_recording",
+    skip_all,
+    fields(tawai.outbound.service = "musicbrainz", otel.kind = "client")
+)]
 pub async fn fetch_recording(client: &reqwest::Client, mbid: &str) -> Result<RecordingInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/{mbid}?inc=artists+releases+isrcs&fmt=json"

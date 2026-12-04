@@ -39,6 +39,12 @@ pub struct AlbumWriteMeta {
     pub total_discs: i32,
 }
 
+#[tracing::instrument(
+    name = "db.library.lookup_track",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "lookup_track"),
+    err
+)]
 pub async fn lookup_track(
     pool: &DatabasePool,
     track_id: &str,
@@ -49,6 +55,12 @@ pub async fn lookup_track(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.lookup_track_by_file_path",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "lookup_track_by_file_path"),
+    err
+)]
 pub async fn lookup_track_by_file_path(
     pool: &DatabasePool,
     file_path: &str,
@@ -223,6 +235,12 @@ pub async fn track_exists_by_fingerprint(
 
 /// Map the fingerprints of rows sitting at `paths` to the track id that owns
 /// each one, so stale rows can be dropped by id rather than by path.
+#[tracing::instrument(
+    name = "db.library.fingerprint_ids_of",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "fingerprint_ids_of"),
+    err
+)]
 pub async fn fingerprint_ids_of(
     pool: &DatabasePool,
     paths: &std::collections::HashSet<String>,
@@ -249,6 +267,12 @@ pub async fn insert_fingerprint(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.all_track_file_paths",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "all_track_file_paths"),
+    err
+)]
 pub async fn all_track_file_paths(pool: &DatabasePool) -> anyhow::Result<Vec<String>> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::all_track_file_paths(p).await,
@@ -256,6 +280,12 @@ pub async fn all_track_file_paths(pool: &DatabasePool) -> anyhow::Result<Vec<Str
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.all_track_source_keys",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "all_track_source_keys"),
+    err
+)]
 pub async fn all_track_source_keys(
     pool: &DatabasePool,
 ) -> anyhow::Result<Vec<(String, String, String)>> {
@@ -265,6 +295,12 @@ pub async fn all_track_source_keys(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.track_id_by_file_path",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "track_id_by_file_path"),
+    err
+)]
 pub async fn track_id_by_file_path(
     pool: &DatabasePool,
     file_path: &str,
@@ -291,6 +327,12 @@ pub async fn delete_track_by_file_path(pool: &DatabasePool, file_path: &str) -> 
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.delete_all_library",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "delete_all_library"),
+    err
+)]
 pub async fn delete_all_library(pool: &DatabasePool) -> anyhow::Result<()> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::delete_all_library(p).await,
@@ -298,6 +340,12 @@ pub async fn delete_all_library(pool: &DatabasePool) -> anyhow::Result<()> {
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_tracks",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_tracks"),
+    err
+)]
 pub async fn list_tracks(
     pool: &DatabasePool,
     album_id: Option<&str>,
@@ -308,6 +356,12 @@ pub async fn list_tracks(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_albums",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_albums"),
+    err
+)]
 pub async fn list_albums(
     pool: &DatabasePool,
     artist_id: Option<&str>,
@@ -319,6 +373,12 @@ pub async fn list_albums(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.get_album_cover",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_album_cover"),
+    err
+)]
 pub async fn get_album_cover(
     pool: &DatabasePool,
     album_id: &str,
@@ -329,6 +389,12 @@ pub async fn get_album_cover(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.get_track_cover",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_track_cover"),
+    err
+)]
 pub async fn get_track_cover(
     pool: &DatabasePool,
     track_id: &str,
@@ -339,6 +405,12 @@ pub async fn get_track_cover(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_artists",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_artists"),
+    err
+)]
 pub async fn list_artists(pool: &DatabasePool) -> anyhow::Result<Vec<ArtistInfo>> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::list_artists(p).await,
@@ -346,6 +418,12 @@ pub async fn list_artists(pool: &DatabasePool) -> anyhow::Result<Vec<ArtistInfo>
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_playlists",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_playlists"),
+    err
+)]
 pub async fn list_playlists(pool: &DatabasePool) -> anyhow::Result<Vec<PlaylistInfo>> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::list_playlists(p).await,
@@ -353,6 +431,12 @@ pub async fn list_playlists(pool: &DatabasePool) -> anyhow::Result<Vec<PlaylistI
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.create_playlist",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "create_playlist"),
+    err
+)]
 pub async fn create_playlist(
     pool: &DatabasePool,
     user_id: &str,
@@ -364,6 +448,12 @@ pub async fn create_playlist(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.delete_playlist",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "delete_playlist"),
+    err
+)]
 pub async fn delete_playlist(pool: &DatabasePool, playlist_id: &str) -> anyhow::Result<()> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::delete_playlist(p, playlist_id).await,
@@ -371,6 +461,12 @@ pub async fn delete_playlist(pool: &DatabasePool, playlist_id: &str) -> anyhow::
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.get_playlist_tracks",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_playlist_tracks"),
+    err
+)]
 pub async fn get_playlist_tracks(
     pool: &DatabasePool,
     playlist_id: &str,
@@ -381,6 +477,12 @@ pub async fn get_playlist_tracks(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.add_track_to_playlist",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "add_track_to_playlist"),
+    err
+)]
 pub async fn add_track_to_playlist(
     pool: &DatabasePool,
     playlist_id: &str,
@@ -396,6 +498,12 @@ pub async fn add_track_to_playlist(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.remove_track_from_playlist",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "remove_track_from_playlist"),
+    err
+)]
 pub async fn remove_track_from_playlist(
     pool: &DatabasePool,
     playlist_id: &str,
@@ -411,6 +519,12 @@ pub async fn remove_track_from_playlist(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_tracks_by_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_tracks_by_source"),
+    err
+)]
 pub async fn list_tracks_by_source(
     pool: &DatabasePool,
     source_id: &str,
@@ -421,6 +535,12 @@ pub async fn list_tracks_by_source(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.get_album_mbid",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_album_mbid"),
+    err
+)]
 pub async fn get_album_mbid(pool: &DatabasePool, album_id: &str) -> anyhow::Result<Option<String>> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::get_album_mbid(p, album_id).await,
@@ -428,6 +548,12 @@ pub async fn get_album_mbid(pool: &DatabasePool, album_id: &str) -> anyhow::Resu
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.list_unidentified_tracks",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_unidentified_tracks"),
+    err
+)]
 pub async fn list_unidentified_tracks(
     pool: &DatabasePool,
     source_id: Option<&str>,
@@ -450,6 +576,12 @@ pub async fn lookup_fingerprint_by_id(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.update_track",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "update_track"),
+    err
+)]
 pub async fn update_track(
     pool: &DatabasePool,
     track_id: &str,
@@ -562,6 +694,12 @@ pub async fn update_track_tags_from_audio_tag(
 
 /// Sync an edited tag set to the library row matching `file_path`. Returns
 /// `Ok(false)` when no library row matches (the caller should skip silently).
+#[tracing::instrument(
+    name = "db.library.sync_track_tags_by_file_path",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "sync_track_tags_by_file_path"),
+    err
+)]
 pub async fn sync_track_tags_by_file_path(
     pool: &DatabasePool,
     file_path: &str,
@@ -578,6 +716,12 @@ pub async fn sync_track_tags_by_file_path(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.delete_tracks_by_source_id",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "delete_tracks_by_source_id"),
+    err
+)]
 pub async fn delete_tracks_by_source_id(
     pool: &DatabasePool,
     source_id: &str,
@@ -598,6 +742,12 @@ pub async fn delete_tracks_by_source_id(
 ///
 /// `context` is the live app context handle: sources that derive paths from
 /// the global naming pattern (tawai) read it from the config at every use.
+#[tracing::instrument(
+    name = "db.library.delete_track",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "delete_track"),
+    err
+)]
 pub async fn delete_track(
     pool: &DatabasePool,
     client: &reqwest::Client,
@@ -679,6 +829,12 @@ pub async fn insert_album_artists(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.reorder_playlist_tracks",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "reorder_playlist_tracks"),
+    err
+)]
 pub async fn reorder_playlist_tracks(
     pool: &DatabasePool,
     playlist_id: &str,
@@ -694,6 +850,12 @@ pub async fn reorder_playlist_tracks(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library.find_or_create_collection",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "find_or_create_collection"),
+    err
+)]
 pub async fn find_or_create_collection(
     pool: &DatabasePool,
     name: &str,

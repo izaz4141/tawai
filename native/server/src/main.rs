@@ -24,11 +24,18 @@ fn main() {
             logger::enable_tracing();
         }
 
-        run(guard).await;
+        let meter_provider = observability::init_metrics();
+
+        run(guard, meter_provider).await;
     });
 }
 
-async fn run(guard: init_tracing_opentelemetry::Guard) {
+async fn run(
+    guard: init_tracing_opentelemetry::Guard,
+    meter_provider: Option<
+        init_tracing_opentelemetry::opentelemetry_sdk::metrics::SdkMeterProvider,
+    >,
+) {
     let _guard = guard;
 
     logger::debug("Initializing Tawai Server...");
@@ -141,4 +148,9 @@ async fn run(guard: init_tracing_opentelemetry::Guard) {
     }
 
     let _ = server_task.await;
+
+    if let Some(provider) = meter_provider {
+        let _ = provider.force_flush();
+        let _ = provider.shutdown();
+    }
 }
