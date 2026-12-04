@@ -157,6 +157,9 @@ async fn musicbrainz_request(
     let status = resp.status();
     record_response_status(status);
     let body = resp.text().await;
+    if body.is_err() {
+        tracing::Span::current().record("otel.status_code", "error");
+    }
     Ok((status, body))
 }
 
@@ -258,6 +261,9 @@ async fn acoustid_request(
     let status = resp.status();
     record_response_status(status);
     let body = resp.text().await;
+    if body.is_err() {
+        tracing::Span::current().record("otel.status_code", "error");
+    }
     Ok((status, body))
 }
 
