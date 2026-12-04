@@ -57,7 +57,7 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let (status, body_text) = match musicbrainz_request(client, url).await {
+        let (status, body) = match musicbrainz_request(client, url).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -67,6 +67,24 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
                 ));
                 continue;
             }
+        };
+
+        let body_text = match body {
+            Ok(body) => body,
+            Err(e) if is_retryable_status(status) => {
+                last_err = Some(anyhow::anyhow!(
+                    "MusicBrainz response body read failed for URL [{}] (status {}): {}",
+                    url,
+                    status,
+                    e
+                ));
+                continue;
+            }
+            Err(e) => anyhow::bail!(
+                "MusicBrainz API returned {} but reading the response body failed: {}",
+                status,
+                e
+            ),
         };
 
         if status.is_success() {
@@ -111,6 +129,12 @@ fn record_response_status(status: reqwest::StatusCode) {
     }
 }
 
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_success()
+        || status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 #[tracing::instrument(
     name = "tawai.outbound.musicbrainz_request_attempt",
     skip_all,
@@ -124,7 +148,7 @@ fn record_response_status(status: reqwest::StatusCode) {
 async fn musicbrainz_request(
     client: &reqwest::Client,
     url: &str,
-) -> reqwest::Result<(reqwest::StatusCode, String)> {
+) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
     let resp = client
         .get(url)
         .header(header::USER_AGENT, MB_UA)
@@ -132,7 +156,7 @@ async fn musicbrainz_request(
         .await?;
     let status = resp.status();
     record_response_status(status);
-    let body = resp.text().await?;
+    let body = resp.text().await;
     Ok((status, body))
 }
 
@@ -152,7 +176,7 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let (status, body_text) = match acoustid_request(client, url, form).await {
+        let (status, body) = match acoustid_request(client, url, form).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -161,6 +185,23 @@ async fn mb_post_form_json<T: DeserializeOwned>(
                 ));
                 continue;
             }
+        };
+
+        let body_text = match body {
+            Ok(body) => body,
+            Err(e) if is_retryable_status(status) => {
+                last_err = Some(anyhow::anyhow!(
+                    "AcoustID response body read failed (status {}): {}",
+                    status,
+                    e
+                ));
+                continue;
+            }
+            Err(e) => anyhow::bail!(
+                "AcoustID API returned {} but reading the response body failed: {}",
+                status,
+                e
+            ),
         };
 
         if status.is_success() {
@@ -207,7 +248,7 @@ async fn acoustid_request(
     client: &reqwest::Client,
     url: &str,
     form: &[(&str, &str)],
-) -> reqwest::Result<(reqwest::StatusCode, String)> {
+) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
     let resp = client
         .post(url)
         .header(header::USER_AGENT, MB_UA)
@@ -216,7 +257,7 @@ async fn acoustid_request(
         .await?;
     let status = resp.status();
     record_response_status(status);
-    let body = resp.text().await?;
+    let body = resp.text().await;
     Ok((status, body))
 }
 
