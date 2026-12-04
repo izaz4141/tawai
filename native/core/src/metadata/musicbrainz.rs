@@ -105,6 +105,11 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
     }))
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.acoustid_request",
+    skip_all,
+    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
+)]
 async fn mb_post_form_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
@@ -213,18 +218,27 @@ fn genre_names(genres: Option<&[MusicBrainzGenre]>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.cover_art_request",
+    skip_all,
+    fields(tawai.outbound.service = "coverartarchive", otel.kind = "client")
+)]
+async fn cover_art_request(client: &reqwest::Client, url: &str) -> bool {
+    matches!(
+        client
+            .head(url)
+            .header(header::USER_AGENT, MB_UA)
+            .send()
+            .await,
+        Ok(resp) if resp.status().is_success()
+    )
+}
+
 async fn find_cover_url(client: &reqwest::Client, releases: &[ReleaseInfo]) -> Option<String> {
     for r in releases {
         let url = cover_url(&r.id);
-        if let Ok(resp) = client
-            .head(&url)
-            .header(header::USER_AGENT, MB_UA)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return Some(url);
-            }
+        if cover_art_request(client, &url).await {
+            return Some(url);
         }
     }
     None
@@ -246,7 +260,7 @@ fn format_acoustid_date(date: AcoustIdDate) -> Option<String> {
 #[tracing::instrument(
     name = "tawai.outbound.lookup_by_fingerprint",
     skip_all,
-    fields(tawai.outbound.service = "acoustid", otel.kind = "client")
+    fields(otel.kind = "internal")
 )]
 pub async fn lookup_by_fingerprint(
     client: &reqwest::Client,
