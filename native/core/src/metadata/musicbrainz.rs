@@ -135,6 +135,16 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+async fn send_request(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    match request.send().await {
+        Ok(resp) => Ok(resp),
+        Err(e) => {
+            tracing::Span::current().record("otel.status_code", "error");
+            Err(e)
+        }
+    }
+}
+
 #[tracing::instrument(
     name = "tawai.outbound.musicbrainz_request_attempt",
     skip_all,
@@ -149,11 +159,7 @@ async fn musicbrainz_request(
     client: &reqwest::Client,
     url: &str,
 ) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
-    let resp = client
-        .get(url)
-        .header(header::USER_AGENT, MB_UA)
-        .send()
-        .await?;
+    let resp = send_request(client.get(url).header(header::USER_AGENT, MB_UA)).await?;
     let status = resp.status();
     record_response_status(status);
     let body = resp.text().await;
@@ -252,12 +258,13 @@ async fn acoustid_request(
     url: &str,
     form: &[(&str, &str)],
 ) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
-    let resp = client
-        .post(url)
-        .header(header::USER_AGENT, MB_UA)
-        .form(form)
-        .send()
-        .await?;
+    let resp = send_request(
+        client
+            .post(url)
+            .header(header::USER_AGENT, MB_UA)
+            .form(form),
+    )
+    .await?;
     let status = resp.status();
     record_response_status(status);
     let body = resp.text().await;
