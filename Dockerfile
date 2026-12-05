@@ -47,9 +47,12 @@ RUN apk add --no-cache \
     perl \
     make \
     curl \
-    ffmpeg7-dev \
     clang-dev \
     clang-libclang
+
+RUN apk add --no-cache \
+    --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community \
+    ffmpeg8-dev
 
 COPY Cargo.toml Cargo.lock ./
 COPY native ./native
@@ -75,8 +78,11 @@ RUN apk add --no-cache \
     su-exec \
     curl \
     gcompat \
-    tzdata \
-    ffmpeg7
+    tzdata
+
+RUN apk add --no-cache \
+    --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community \
+    ffmpeg8
 
 RUN addgroup -g 1000 tawai && \
     adduser -u 1000 -G tawai -D -s /bin/bash tawai && \
