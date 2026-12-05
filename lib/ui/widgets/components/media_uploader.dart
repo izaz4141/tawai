@@ -1,11 +1,12 @@
 import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/widgets/app_snackbar.dart';
 import 'package:tawai/ui/widgets/components/empty_state.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 
 class UploadedMediaFile {
   final String name;

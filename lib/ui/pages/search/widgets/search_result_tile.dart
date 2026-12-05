@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/pages/search/search_types.dart';
 import 'package:tawai/utils/helper.dart';
@@ -92,9 +92,8 @@ class SearchResultTile extends StatelessWidget {
             if (entry.duration != null)
               Text(
                 formatDuration(entry.duration),
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: colors.outline),
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.outline),
               ),
           ],
         ),

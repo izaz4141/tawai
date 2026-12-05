@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:just_audio/just_audio.dart';
 
 import 'package:tawai/services/playback_service.dart';
@@ -278,9 +278,8 @@ class _PlayerPageState extends State<PlayerPage> {
             children: [
               Text(
                 isQueue ? 'Queue' : 'Lyrics',
-                style: Theme.of(
-                  context,
-                ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
+                style: Theme.of(context).textTheme.titleSmall
+                    ?.copyWith(fontWeight: FontWeight.bold),
               ),
               if (isQueue) ...[
                 SizedBox(width: AppTheme.spaceSM * spaceScale),

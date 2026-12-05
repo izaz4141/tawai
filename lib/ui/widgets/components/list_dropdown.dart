@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:tawai/ui/theme/app_theme.dart';
@@ -142,9 +142,9 @@ class _ListDropdownState extends State<ListDropdown> {
                                   '(unavailable)',
                                   style: TextStyle(
                                     fontSize: 10,
-                                    color: Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant,
                                   ),
                                 ),
                             ],

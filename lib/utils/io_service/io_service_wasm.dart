@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as html;
+
 import 'io_service_base.dart';
+
 import 'package:tawai/ui/widgets/dialog/folder_picker_dialog.dart';
 
 class WasmIOService implements IOService {
@@ -79,11 +82,12 @@ class WasmIOService implements IOService {
   }
 
   @override
-  Future<String?> getDirectoryPath(
+  Future<Uri?> pickDirectory(
     BuildContext context, {
     String? initialPath,
-  }) {
-    return FolderPickerDialog.show(context, startPath: initialPath);
+  }) async {
+    final path = await FolderPickerDialog.show(context, startPath: initialPath);
+    return path == null ? null : Uri.file(path, windows: false);
   }
 
   @override

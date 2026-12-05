@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/utils/helper.dart';
@@ -27,9 +27,8 @@ class TrackPickerDialog extends StatelessWidget {
             release.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: Theme.of(
-              context,
-            ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: colors.onSurfaceVariant),
           ),
         ],
       ),
@@ -48,9 +47,8 @@ class TrackPickerDialog extends StatelessWidget {
                     width: AppTheme.spaceXL + AppTheme.spaceXS,
                     child: Text(
                       '${track.position}',
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: colors.outline),
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: colors.outline),
                     ),
                   ),
                 const SizedBox(width: AppTheme.spaceSM),
@@ -64,9 +62,8 @@ class TrackPickerDialog extends StatelessWidget {
                 if (track.durationSecs != null)
                   Text(
                     formatDuration(track.durationSecs),
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(color: colors.outline),
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: colors.outline),
                   ),
               ],
             ),

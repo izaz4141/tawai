@@ -3,12 +3,15 @@ import 'dart:io';
 // Prefixed as well, so [NativeIOService.exit] can reach `dart:io`'s exit
 // without calling itself.
 import 'dart:io' as io;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:synchronized/synchronized.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
+
 import 'io_service_base.dart';
+
 import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/ui/widgets/dialog/folder_picker_dialog.dart';
 
@@ -95,14 +98,18 @@ class NativeIOService implements IOService {
   }
 
   @override
-  Future<String?> getDirectoryPath(
+  Future<Uri?> pickDirectory(
     BuildContext context, {
     String? initialPath,
   }) async {
     if (PlatformService().isRemote) {
-      return FolderPickerDialog.show(context, startPath: initialPath);
+      final path = await FolderPickerDialog.show(
+        context,
+        startPath: initialPath,
+      );
+      return path == null ? null : Uri.file(path, windows: false);
     }
-    return await FilePicker.getDirectoryPath();
+    return FilePicker.pickDirectory(initialDirectory: initialPath);
   }
 
   @override

@@ -1,11 +1,12 @@
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 import 'package:collection/collection.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 
 import 'package:tawai/utils/platform_service.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 
 String? _cachedDeviceId;
 

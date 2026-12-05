@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tawai/ui/theme/app_theme.dart';
 
 class AlbumTrackRow extends StatelessWidget {
@@ -55,9 +55,8 @@ class AlbumTrackRow extends StatelessWidget {
                   width: AppTheme.spaceXL * scale,
                   child: Text(
                     '$position',
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(color: colors.outline),
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: colors.outline),
                   ),
                 ),
               const SizedBox(width: AppTheme.spaceSM),
@@ -98,9 +97,8 @@ class AlbumTrackRow extends StatelessWidget {
                     if (subtitle != null)
                       Text(
                         subtitle!,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: subtitleColor ?? colors.outline,
-                        ),
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(color: subtitleColor ?? colors.outline),
                       ),
                   ],
                 ),

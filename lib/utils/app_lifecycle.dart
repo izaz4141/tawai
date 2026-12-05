@@ -1,66 +1,83 @@
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:tray_manager/tray_manager.dart';
-import 'package:window_manager/window_manager.dart';
-import 'package:tawai/utils/single_instance.dart';
 import 'package:tawai/utils/settings.dart';
+import 'package:tawai/utils/single_instance.dart';
+import 'package:tawai/utils/window_service.dart';
 
-final _trayListener = _AppTrayListener();
+class _TrayController {
+  TrayIcon? _icon;
+  Menu? _menu;
 
-class _AppTrayListener extends TrayListener {
-  @override
-  void onTrayIconMouseDown() async {
-    await windowManager.show();
-    await windowManager.restore();
-    await windowManager.focus();
-  }
+  Future<void> init() async {
+    if (kIsWeb || _icon != null) return;
 
-  @override
-  void onTrayIconRightMouseDown() {
-    if (!kIsWeb && !Platform.isLinux) {
-      trayManager.popUpContextMenu();
+    final icon = TrayIcon.createWithIdentifier("id.glicole.tawai");
+    if (icon == null) return;
+    _icon = icon;
+
+    final image = ImageAsset.fromAsset(
+      Platform.isWindows
+          ? 'assets/icons/tawai-filled.png'
+          : 'assets/icons/tawai-filled.svg',
+    );
+    if (image != null) {
+      icon.icon = image;
     }
-  }
 
-  @override
-  void onTrayMenuItemClick(MenuItem menuItem) async {
-    if (menuItem.key == 'show') {
-      await windowManager.show();
-      await windowManager.restore();
-      await windowManager.focus();
-    } else if (menuItem.key == 'exit') {
-      await closeApp();
+    icon.setTooltip('Tawai');
+
+    final menu = Menu.create();
+    if (menu != null) {
+      final showItem = MenuItem.createWithLabelAndType(
+        'Show',
+        MenuItemType.normal,
+      );
+      final exitItem = MenuItem.createWithLabelAndType(
+        'Close',
+        MenuItemType.normal,
+      );
+
+      showItem?.addListener((event) {
+        if (event is MenuItemClickedEvent) _showWindow();
+      });
+      exitItem?.addListener((event) async {
+        if (event is MenuItemClickedEvent) await closeApp();
+      });
+
+      menu.addItem(showItem);
+      menu.addItem(exitItem);
+      icon.setContextMenu(menu);
+      _menu = menu;
     }
+
+    icon.setContextMenuTrigger(ContextMenuTrigger.rightClicked);
+    icon.addListener((event) {
+      if (event is TrayIconClickedEvent) _showWindow();
+    });
+    icon.setVisible(true);
+  }
+
+  Future<void> dispose() async {
+    if (kIsWeb) return;
+    _icon?.dispose();
+    _menu?.dispose();
+    _icon = null;
+    _menu = null;
+  }
+
+  void _showWindow() {
+    final window = WindowService.instance;
+    window.focusWindow();
   }
 }
 
-Future<void> initTray() async {
-  if (kIsWeb) return;
-  await trayManager.setIcon(
-    Platform.isWindows
-        ? 'assets/icons/tawai-filled.ico'
-        : 'assets/icons/tawai-filled.svg',
-  );
-  if (!Platform.isLinux) {
-    await trayManager.setToolTip(
-      'Tawai',
-    ); // tooltip works only on supported platforms
-  }
-  await trayManager.setContextMenu(
-    Menu(
-      items: [
-        MenuItem(key: 'show', label: 'Show'),
-        MenuItem(key: 'exit', label: 'Close'),
-      ],
-    ),
-  );
-  trayManager.addListener(_trayListener);
-}
+final _tray = _TrayController();
 
-Future<void> removeTray() async {
-  trayManager.removeListener(_trayListener);
-  await trayManager.destroy();
-}
+Future<void> initTray() => _tray.init();
+
+Future<void> removeTray() => _tray.dispose();
 
 Future<void> cleanupIntegrations() async {
   if (kIsWeb) return;
@@ -73,5 +90,5 @@ Future<void> closeApp() async {
   // Write everything still pending before the window goes away.
   await SettingsManager.flushPendingSaves();
   await cleanupIntegrations();
-  await windowManager.destroy();
+  WindowService.instance.forceClose();
 }

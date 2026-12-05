@@ -6,7 +6,7 @@ import 'package:flutter_sharing_intent/flutter_sharing_intent.dart';
 import 'package:flutter_sharing_intent/model/sharing_file.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/models/audio_format.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/logger.dart';
 
 /// Receives audio files shared from other Android apps via the system share

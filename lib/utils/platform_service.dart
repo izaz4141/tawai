@@ -1,75 +1,10 @@
-import 'dart:async';
-import 'dart:ui';
 import 'package:flutter/foundation.dart';
-import 'package:window_manager/window_manager.dart';
-import 'package:tawai/utils/logger.dart';
-
 import 'package:tawai/utils/settings.dart';
 
 class PlatformService {
   static final PlatformService _instance = PlatformService._internal();
   factory PlatformService() => _instance;
   PlatformService._internal();
-
-  Future<void> focusWindow() async {
-    if (kIsWeb || (!isLinux && !isWindows && !isMacOS)) {
-      return;
-    }
-
-    try {
-      await windowManager.show();
-      await windowManager.restore();
-      await windowManager.focus();
-      await windowManager.setAlwaysOnTop(true);
-      await windowManager.setAlwaysOnTop(false);
-    } catch (e) {
-      log('Failed to focus window: $e', level: LogLevel.error);
-    }
-  }
-
-  Future<void> initWindow({
-    required WindowListener listener,
-    required VoidCallback onReady,
-  }) async {
-    if (kIsWeb || !isDesktop) return;
-
-    await windowManager.ensureInitialized();
-    await windowManager.setPreventClose(true);
-    const windowOptions = WindowOptions(
-      size: Size(975, 570),
-      center: true,
-      titleBarStyle: TitleBarStyle.hidden,
-      windowButtonVisibility: false,
-    );
-
-    windowManager.addListener(listener);
-    windowManager.waitUntilReadyToShow(windowOptions, onReady);
-  }
-
-  Future<void> startDragging() async {
-    if (kIsWeb || !isDesktop) return;
-    await windowManager.startDragging();
-  }
-
-  Future<bool> isMaximized() async {
-    if (kIsWeb || !isDesktop) return false;
-    return await windowManager.isMaximized();
-  }
-
-  Future<void> maximize() async {
-    if (kIsWeb || !isDesktop) return;
-    await windowManager.maximize();
-  }
-
-  Future<void> unmaximize() async {
-    if (kIsWeb || !isDesktop) return;
-    await windowManager.unmaximize();
-  }
-
-  Future<void> hideWindow() async {
-    if (kIsWeb || !isDesktop) return;
-    await windowManager.hide();
-  }
 
   static bool get isDesktop =>
       !kIsWeb &&

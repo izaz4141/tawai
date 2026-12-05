@@ -1,10 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/widgets/components/list_button.dart';
 import 'package:tawai/ui/widgets/components/list_dropdown.dart';
 import 'package:tawai/ui/widgets/components/section_header.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/system_service.dart';
 
@@ -41,12 +41,14 @@ class _SettingsDownloadsTabState extends State<SettingsDownloadsTab> {
               valueListenable: SettingsManager.downloadFolder,
               builder: (context, path, _) {
                 Future<void> pick() async {
-                  final p = await IOServiceFactory.create().getDirectoryPath(
+                  final uri = await IOServiceFactory.create().pickDirectory(
                     context,
                     initialPath: path.isNotEmpty ? path : null,
                   );
-                  if (p != null && context.mounted) {
-                    SettingsManager.downloadFolder.value = p;
+                  if (uri != null && context.mounted) {
+                    SettingsManager.downloadFolder.value = directoryPathFromUri(
+                      uri,
+                    );
                   }
                 }
 

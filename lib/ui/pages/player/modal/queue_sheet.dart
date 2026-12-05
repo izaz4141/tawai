@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/pages/player/widgets/queue_view.dart';
@@ -30,9 +30,8 @@ class QueueSheet extends StatelessWidget {
               children: [
                 Text(
                   'Queue',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
+                  style: Theme.of(context).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.bold),
                 ),
                 SizedBox(
                   width: AppTheme.spaceSM * AppTheme.spaceScale(context),

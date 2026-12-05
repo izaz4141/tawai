@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tawai/utils/cli_args.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 
 /// Only [IOService.fileExists] matters to the parser, so everything else throws
 /// rather than pretending to work.
@@ -69,9 +69,11 @@ void main() {
     });
 
     test('several files are kept in the order given', () async {
-      final action =
-          await parse(['/music/c.mp3', '/music/b.flac', '/music/a.mp3'])
-              as OpenTarget;
+      final action = await parse([
+        '/music/c.mp3',
+        '/music/b.flac',
+        '/music/a.mp3',
+      ]) as OpenTarget;
       expect(action.targets, ['/music/c.mp3', '/music/b.flac', '/music/a.mp3']);
     });
 

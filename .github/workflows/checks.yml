@@ -21,6 +21,16 @@ jobs:
           FLUTTER_VERSION=$(jq -r '.flutter' .fvmrc)
           echo "FLUTTER_VERSION=${FLUTTER_VERSION}" >> "$GITHUB_ENV"
 
+      - name: Install system deps
+        run: |
+          mkdir -p ~/.apt-cache
+          sudo apt update
+          sudo apt install -y -o Dir::Cache::Archives="$HOME/.apt-cache" \
+            clang cmake ninja-build pkg-config make libgtk-3-dev liblzma-dev \
+            libfuse2 libx11-dev libxi-dev patchelf curl jq \
+            ffmpeg libavcodec-dev libavformat-dev libavfilter-dev libavdevice-dev \
+            libavutil-dev libswscale-dev libswresample-dev
+
       - name: Cache Cargo Binaries
         uses: actions/cache@v4
         with:

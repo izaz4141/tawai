@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:rinf/rinf.dart';
 import 'package:tawai/models/account.dart';
@@ -17,7 +17,7 @@ import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/cli_args.dart';
 import 'package:tawai/utils/file_association_service.dart';
 import 'package:tawai/utils/helper.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/log_service.dart';
 import 'package:tawai/utils/logger.dart';
 import 'package:tawai/utils/platform_service.dart';
@@ -26,9 +26,7 @@ import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/single_instance.dart';
 import 'package:tawai/utils/system_service.dart';
 import 'package:tawai/utils/updater.dart';
-import 'package:window_manager/window_manager.dart';
-
-final _windowListener = _WindowListener();
+import 'package:tawai/utils/window_service.dart';
 
 Future<void> main(List<String> args) async {
   runZonedGuarded(
@@ -82,9 +80,7 @@ Future<void> main(List<String> args) async {
         OpenTargetService.instance.targets.listen(_openTargets);
 
         await SingleInstance.init(
-          () async {
-            await PlatformService().focusWindow();
-          },
+          () => WindowService.instance.focusWindow(),
           _openTargets,
           startupTargets: const [],
         );
@@ -147,11 +143,8 @@ Future<void> main(List<String> args) async {
       }
 
       if (PlatformService.isDesktop) {
-        await PlatformService().initWindow(
-          listener: _windowListener,
-          onReady: () async {
-            await PlatformService().focusWindow();
-          },
+        await WindowService.instance.initWindow(
+          onReady: () => WindowService.instance.focusWindow(),
         );
 
         if (SettingsManager.retreatToTray.value) {
@@ -273,19 +266,6 @@ Future<void> _resolveCurrentUser() async {
       SettingsManager.currentUserId.value = user.userId;
       await SettingsManager.saveAll();
       return;
-    }
-  }
-}
-
-class _WindowListener extends WindowListener {
-  @override
-  void onWindowClose() async {
-    if (SettingsManager.retreatToTray.value) {
-      if (PlatformService.isDesktop) {
-        await PlatformService().hideWindow();
-      }
-    } else {
-      await closeApp();
     }
   }
 }

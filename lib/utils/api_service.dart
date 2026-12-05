@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart';
 
 import 'package:tawai/src/bindings/bindings.dart';
 
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/platform_service.dart';
 
 import 'package:tawai/utils/bindings_json.dart';
@@ -557,9 +558,8 @@ class APIService {
 
   Future<FsListing?> listDirectory(String path) async {
     try {
-      final uri = Uri.parse(
-        '$baseUrl/api/tawai/system/fs/list',
-      ).replace(queryParameters: {'path': path});
+      final uri = Uri.parse('$baseUrl/api/tawai/system/fs/list')
+          .replace(queryParameters: {'path': path});
       final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         return FsListing.fromJson(
@@ -2061,9 +2061,8 @@ class APIService {
       };
       if (album != null) params['album'] = album;
       if (duration != null) params['duration'] = duration.toString();
-      final uri = Uri.parse(
-        '$baseUrl/api/tawai/library/identify/lyrics',
-      ).replace(queryParameters: params);
+      final uri = Uri.parse('$baseUrl/api/tawai/library/identify/lyrics')
+          .replace(queryParameters: params);
       final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
@@ -3428,9 +3427,8 @@ class APIService {
         if (count != null) params['count'] = count.toString();
         if (offset != null) params['offset'] = offset.toString();
       }
-      final uri = Uri.parse(
-        '$baseUrl/api/tawai/discovery/lb$endpoint',
-      ).replace(queryParameters: params);
+      final uri = Uri.parse('$baseUrl/api/tawai/discovery/lb$endpoint')
+          .replace(queryParameters: params);
       final response = await _get(uri, headers: _authHeaders());
       if (response.statusCode == 200) {
         final obj = jsonDecode(response.body) as Map<String, dynamic>;
