@@ -104,16 +104,14 @@ class AlbumResultCard extends StatelessWidget {
                     album.albumTitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w600),
                   ),
                   Text(
                     '${album.userTracks.length} track${album.userTracks.length == 1 ? '' : 's'} · '
                     '${album.unsavedCount} unsaved',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colors.onSurfaceVariant,
-                    ),
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: colors.onSurfaceVariant),
                   ),
                 ],
               ),
@@ -148,9 +146,8 @@ class AlbumResultCard extends StatelessWidget {
               Expanded(
                 child: Text(
                   'Select correct track for: ${editingTrack?.title ?? ''}',
-                  style: Theme.of(
-                    context,
-                  ).textTheme.labelMedium?.copyWith(color: colors.primary),
+                  style: Theme.of(context).textTheme.labelMedium
+                      ?.copyWith(color: colors.primary),
                 ),
               ),
               TextButton(

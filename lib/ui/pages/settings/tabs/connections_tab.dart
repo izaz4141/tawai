@@ -215,9 +215,9 @@ class _SettingsConnectionsTabState extends State<SettingsConnectionsTab> {
                   title: 'Require Login',
                   subtitle: 'Enforce authentication for remote access',
                   valueListenable: SettingsManager.requireLogin,
-                  defaultValue:
-                      SettingsManager.defaultFor('server.require_login')
-                          as bool?,
+                  defaultValue: SettingsManager.defaultFor(
+                    'server.require_login',
+                  ) as bool?,
                 ),
                 SizedBox(
                   height: AppTheme.spaceSM * AppTheme.spaceScale(context),
@@ -399,9 +399,8 @@ class _SettingsConnectionsTabState extends State<SettingsConnectionsTab> {
             Text(
               'Link your ListenBrainz account to enable scrobbling '
               'and discover new music based on your listening habits.',
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant),
             ),
           ],
         );

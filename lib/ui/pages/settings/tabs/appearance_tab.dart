@@ -43,9 +43,9 @@ class _SettingsAppearanceTabState extends State<SettingsAppearanceTab> {
           title: 'Dynamic Color',
           subtitle: 'Use system accent color',
           valueListenable: SettingsManager.useDynamicColor,
-          defaultValue:
-              SettingsManager.defaultFor('interface.theme.dynamic_color')
-                  as bool?,
+          defaultValue: SettingsManager.defaultFor(
+            'interface.theme.dynamic_color',
+          ) as bool?,
         ),
         ValueListenableBuilder<bool>(
           valueListenable: SettingsManager.useDynamicColor,
@@ -105,9 +105,9 @@ class _SettingsAppearanceTabState extends State<SettingsAppearanceTab> {
             title: 'Retreat to Tray',
             subtitle: 'Minimize to system tray instead of quitting',
             valueListenable: SettingsManager.retreatToTray,
-            defaultValue:
-                SettingsManager.defaultFor('interface.window.retreat_to_tray')
-                    as bool?,
+            defaultValue: SettingsManager.defaultFor(
+              'interface.window.retreat_to_tray',
+            ) as bool?,
           ),
         ],
       ],

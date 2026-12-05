@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -284,9 +285,8 @@ class SettingsManager {
   /// Reads the manifest and folds its defaults into a nested document.
   static Future<void> _loadSchema() async {
     try {
-      final raw = TomlDocument.parse(
-        await rootBundle.loadString(schemaAsset),
-      ).toMap();
+      final raw = TomlDocument.parse(await rootBundle.loadString(schemaAsset))
+          .toMap();
       schemaVersion = (raw['version'] as num?)?.toInt() ?? 1;
       _specs = raw['settings'] is Map<String, dynamic>
           ? _flattenSettings(raw['settings'] as Map<String, dynamic>)

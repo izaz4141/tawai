@@ -282,11 +282,12 @@ class _TagEditorDialogState extends State<_TagEditorDialog> {
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty)
           .toList();
-      List<String> multi(String key) => _ctrl(key).text
-          .split(';')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
+      List<String> multi(String key) =>
+          _ctrl(key).text
+              .split(';')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
       String? textOrNull(String key) =>
           _ctrl(key).text.isNotEmpty ? _ctrl(key).text : null;
 

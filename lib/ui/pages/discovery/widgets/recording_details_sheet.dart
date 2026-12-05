@@ -197,9 +197,8 @@ class _MetaChip extends StatelessWidget {
           const SizedBox(width: AppTheme.spaceXS),
           Text(
             label,
-            style: Theme.of(
-              context,
-            ).textTheme.labelSmall?.copyWith(color: foreground),
+            style: Theme.of(context).textTheme.labelSmall
+                ?.copyWith(color: foreground),
           ),
         ],
       ),

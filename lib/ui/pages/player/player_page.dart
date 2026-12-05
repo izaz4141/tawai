@@ -278,9 +278,8 @@ class _PlayerPageState extends State<PlayerPage> {
             children: [
               Text(
                 isQueue ? 'Queue' : 'Lyrics',
-                style: Theme.of(
-                  context,
-                ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
+                style: Theme.of(context).textTheme.titleSmall
+                    ?.copyWith(fontWeight: FontWeight.bold),
               ),
               if (isQueue) ...[
                 SizedBox(width: AppTheme.spaceSM * spaceScale),

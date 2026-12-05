@@ -30,9 +30,8 @@ class QueueSheet extends StatelessWidget {
               children: [
                 Text(
                   'Queue',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
+                  style: Theme.of(context).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.bold),
                 ),
                 SizedBox(
                   width: AppTheme.spaceSM * AppTheme.spaceScale(context),

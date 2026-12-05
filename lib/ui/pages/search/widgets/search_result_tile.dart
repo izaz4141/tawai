@@ -92,9 +92,8 @@ class SearchResultTile extends StatelessWidget {
             if (entry.duration != null)
               Text(
                 formatDuration(entry.duration),
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: colors.outline),
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.outline),
               ),
           ],
         ),
