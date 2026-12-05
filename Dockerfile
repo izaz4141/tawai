@@ -47,7 +47,7 @@ RUN apk add --no-cache \
     perl \
     make \
     curl \
-    ffmpeg8-dev \
+    ffmpeg7-dev \
     clang-dev \
     clang-libclang
 
@@ -76,7 +76,7 @@ RUN apk add --no-cache \
     curl \
     gcompat \
     tzdata \
-    ffmpeg8
+    ffmpeg7
 
 RUN addgroup -g 1000 tawai && \
     adduser -u 1000 -G tawai -D -s /bin/bash tawai && \
