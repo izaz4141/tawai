@@ -1,7 +1,5 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/widgets/app_snackbar.dart';
@@ -13,8 +11,11 @@ import 'package:tawai/utils/updater.dart';
 import 'package:tawai/utils/system_service.dart';
 import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/api_service.dart';
+
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:simple_icons/simple_icons.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 class SystemApp extends StatefulWidget {
   const SystemApp({super.key});
@@ -147,8 +148,8 @@ class _SystemAppState extends State<SystemApp> {
               ),
               child: Column(
                 children: [
-                  FaIcon(
-                    FontAwesomeIcons.github,
+                  Icon(
+                    SimpleIcons.github,
                     size: AppTheme.iconLG * AppTheme.iconScale(context),
                   ),
                   Text('GitHub', style: textTheme.bodyMedium),
