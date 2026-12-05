@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'package:tawai/src/bindings/bindings.dart';
 
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/platform_service.dart';
 
 import 'package:tawai/utils/bindings_json.dart';

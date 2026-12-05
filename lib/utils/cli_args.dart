@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:tawai/models/audio_format.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 
 /// What the process was asked to do on the command line.
 sealed class CliAction {

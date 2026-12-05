@@ -13,7 +13,7 @@ import 'package:tawai/ui/widgets/components/media_uploader.dart';
 import 'package:tawai/ui/widgets/dialog/identify_dialog.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/helper.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 
 Future<void> showTagEditorDialog(BuildContext context, {String? initialPath}) {
   return showDialog(

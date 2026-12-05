@@ -7,7 +7,7 @@ import 'package:toml/toml.dart';
 
 import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/logger.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/rinf_service.dart';

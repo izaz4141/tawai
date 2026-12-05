@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -9,6 +10,9 @@ class PickFileResult {
 
   const PickFileResult({this.name, this.bytes, this.path});
 }
+
+String directoryPathFromUri(Uri uri) =>
+    uri.scheme == 'file' ? uri.toFilePath() : uri.toString();
 
 abstract class IOService {
   Future<String> getConfigDir();
@@ -22,7 +26,7 @@ abstract class IOService {
   Future<bool> directoryExists(String path);
   Future<Uint8List> readFileBytes(String path);
   Future<void> writeFileBytes(String path, Uint8List bytes);
-  Future<String?> getDirectoryPath(BuildContext context, {String? initialPath});
+  Future<Uri?> pickDirectory(BuildContext context, {String? initialPath});
   Future<void> setPermissions(String path, String mode);
   String? getCookie(String name);
   String? getEnv(String env);

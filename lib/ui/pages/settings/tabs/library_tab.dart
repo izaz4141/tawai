@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/src/bindings/bindings.dart';
@@ -10,7 +11,7 @@ import 'package:tawai/ui/widgets/components/section_header.dart';
 import 'package:tawai/ui/widgets/components/list_switch.dart';
 import 'package:tawai/ui/widgets/dialog/naming_format.dart';
 import 'package:tawai/utils/bridge_service.dart';
-import 'package:tawai/utils/io_service.dart';
+import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/listenbrainz_state.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/models/recommendation_source.dart';
@@ -549,8 +550,7 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
                   child: Text('Picard-style'),
                 ),
                 DropdownMenuItem(
-                  value:
-                      '{album}{album_disambiguation? (|)}/{album_artist?|_}{album?|_}{disc_prefix}{track_padded}_{title}',
+                  value: '{album}{album_disambiguation? (|)}/{album_artist?|_}{album?|_}{disc_prefix}{track_padded}_{title}',
                   child: Text('Album/DirPrefix_TrackNo_Title'),
                 ),
                 DropdownMenuItem(
@@ -781,11 +781,12 @@ class _AddSourceDialogState extends State<_AddSourceDialog> {
   }
 
   Future<void> _pickFolder() async {
-    final path = await IOServiceFactory.create().getDirectoryPath(
+    final uri = await IOServiceFactory.create().pickDirectory(
       context,
       initialPath: _localPath.isNotEmpty ? _localPath : null,
     );
-    if (path != null) {
+    if (uri != null) {
+      final path = directoryPathFromUri(uri);
       setState(() {
         _localPath = path;
         if (_nameCtrl.text.isEmpty) _nameCtrl.text = path.split('/').last;
@@ -1190,8 +1191,7 @@ class _AddSourceDialogState extends State<_AddSourceDialog> {
                   controller: _tawaiServersCtrl,
                   decoration: const InputDecoration(
                     labelText: 'Server Addresses',
-                    hintText:
-                        'https://ac.ex.com:443, https://ac.ss.com:443, http://127.0.0.1:8181',
+                    hintText: 'https://ac.ex.com:443, https://ac.ss.com:443, http://127.0.0.1:8181',
                     helperText:
                         'Multiple server URLs separated by commas. First is '
                         'preferred (e.g. home network), the rest are used as '
