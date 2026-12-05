@@ -14,6 +14,7 @@ import 'package:tawai/utils/image_cache.dart';
 import 'package:tawai/utils/io_service.dart';
 import 'package:tawai/utils/logger.dart';
 import 'package:tawai/utils/helper.dart';
+import 'package:tawai/utils/window_service.dart';
 
 /// Bridges [PlaybackService] to `audio_service` so that playback can be
 /// controlled from the Android media notification / lock screen and, on web,
@@ -42,7 +43,7 @@ class TawaiAudioHandler extends BaseAudioHandler with SeekHandler {
         canPlay: true,
         canPause: true,
         canControl: true,
-        onRaiseRequest: () async => PlatformService().focusWindow(),
+        onRaiseRequest: () async => WindowService.instance.focusWindow(),
         onQuitRequest: () => closeApp(),
       );
     }

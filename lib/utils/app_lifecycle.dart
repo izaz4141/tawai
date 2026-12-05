@@ -1,18 +1,19 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:tray_manager/tray_manager.dart';
-import 'package:window_manager/window_manager.dart';
 import 'package:tawai/utils/single_instance.dart';
 import 'package:tawai/utils/settings.dart';
+import 'package:tawai/utils/window_service.dart';
 
 final _trayListener = _AppTrayListener();
 
 class _AppTrayListener extends TrayListener {
   @override
-  void onTrayIconMouseDown() async {
-    await windowManager.show();
-    await windowManager.restore();
-    await windowManager.focus();
+  void onTrayIconMouseDown() {
+    final window = WindowService.instance;
+    window.show();
+    window.restore();
+    window.focus();
   }
 
   @override
@@ -25,9 +26,10 @@ class _AppTrayListener extends TrayListener {
   @override
   void onTrayMenuItemClick(MenuItem menuItem) async {
     if (menuItem.key == 'show') {
-      await windowManager.show();
-      await windowManager.restore();
-      await windowManager.focus();
+      final window = WindowService.instance;
+      window.show();
+      window.restore();
+      window.focus();
     } else if (menuItem.key == 'exit') {
       await closeApp();
     }
@@ -73,5 +75,5 @@ Future<void> closeApp() async {
   // Write everything still pending before the window goes away.
   await SettingsManager.flushPendingSaves();
   await cleanupIntegrations();
-  await windowManager.destroy();
+  WindowService.instance.forceClose();
 }

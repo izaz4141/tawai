@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:tawai/utils/platform_service.dart';
+import 'package:tawai/utils/window_service.dart';
 import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/widgets/window_controls.dart';
 import 'package:tawai/ui/widgets/app_drawer.dart';
@@ -78,13 +79,14 @@ class HomePage extends StatelessWidget {
                 child: GestureDetector(
                   behavior: HitTestBehavior.translucent,
                   onPanStart: (details) {
-                    PlatformService().startDragging();
+                    WindowService.instance.startDragging();
                   },
-                  onDoubleTap: () async {
-                    if (await PlatformService().isMaximized()) {
-                      await PlatformService().unmaximize();
+                  onDoubleTap: () {
+                    final window = WindowService.instance.window();
+                    if (window?.isMaximized ?? false) {
+                      WindowService.instance.unmaximize();
                     } else {
-                      await PlatformService().maximize();
+                      WindowService.instance.maximize();
                     }
                   },
                 ),

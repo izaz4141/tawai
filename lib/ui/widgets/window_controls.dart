@@ -1,47 +1,71 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:window_manager/window_manager.dart';
-import 'package:tawai/utils/settings.dart';
+import 'package:tawai/utils/window_service.dart';
 
 class WindowControls extends StatefulWidget {
-  const WindowControls({super.key});
+  const WindowControls({super.key, this.windowId});
+
+  final WindowId? windowId;
 
   @override
   State<WindowControls> createState() => _WindowControlsState();
 }
 
-class _WindowControlsState extends State<WindowControls> with WindowListener {
+class _WindowControlsState extends State<WindowControls> {
+  ListenerId? _listenerId;
+  WindowId? _subscribedWindowId;
   bool _isMaximized = false;
 
   @override
   void initState() {
     super.initState();
-    windowManager.addListener(this);
-    _init();
+    _subscribe();
+  }
+
+  @override
+  void didUpdateWidget(covariant WindowControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.windowId != widget.windowId) {
+      _unsubscribe();
+      _subscribe();
+    }
   }
 
   @override
   void dispose() {
-    windowManager.removeListener(this);
+    _unsubscribe();
     super.dispose();
   }
 
-  void _init() async {
-    _isMaximized = await windowManager.isMaximized();
-    if (mounted) setState(() {});
+  void _subscribe() {
+    final service = WindowService.instance;
+    _subscribedWindowId = widget.windowId;
+    _isMaximized = service.window(id: widget.windowId)?.isMaximized ?? false;
+    _listenerId = service.addListener(_onWindowEvent, id: widget.windowId);
   }
 
-  @override
-  void onWindowMaximize() {
-    setState(() {
-      _isMaximized = true;
-    });
+  void _unsubscribe() {
+    final listenerId = _listenerId;
+    if (listenerId != null) {
+      WindowService.instance.removeListener(
+        listenerId,
+        id: _subscribedWindowId,
+      );
+    }
+    _listenerId = null;
+    _subscribedWindowId = null;
   }
 
-  @override
-  void onWindowUnmaximize() {
-    setState(() {
-      _isMaximized = false;
-    });
+  void _onWindowEvent(WindowEvent event) {
+    if (event is! WindowMaximizedEvent && event is! WindowRestoredEvent) {
+      return;
+    }
+
+    final isMaximized =
+        WindowService.instance.window(id: widget.windowId)?.isMaximized ??
+        false;
+    if (mounted && isMaximized != _isMaximized) {
+      setState(() => _isMaximized = isMaximized);
+    }
   }
 
   Widget _buildButton({
@@ -64,12 +88,13 @@ class _WindowControlsState extends State<WindowControls> with WindowListener {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final service = WindowService.instance;
 
     return Row(
       children: [
         _buildButton(
           icon: Icons.minimize_rounded,
-          onPressed: () => windowManager.minimize(),
+          onPressed: () => service.minimize(id: widget.windowId),
           colors: colors,
         ),
         _buildButton(
@@ -78,9 +103,9 @@ class _WindowControlsState extends State<WindowControls> with WindowListener {
               : Icons.crop_square_rounded,
           onPressed: () {
             if (_isMaximized) {
-              windowManager.unmaximize();
+              service.unmaximize(id: widget.windowId);
             } else {
-              windowManager.maximize();
+              service.maximize(id: widget.windowId);
             }
           },
           colors: colors,
@@ -88,11 +113,7 @@ class _WindowControlsState extends State<WindowControls> with WindowListener {
         _buildButton(
           icon: Icons.close_rounded,
           onPressed: () {
-            if (SettingsManager.retreatToTray.value) {
-              windowManager.hide();
-            } else {
-              windowManager.close();
-            }
+            service.close(id: widget.windowId);
           },
           hoverColor: colors.error.withAlpha(26),
           colors: colors,
