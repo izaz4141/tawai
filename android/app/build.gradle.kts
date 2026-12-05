@@ -15,10 +15,7 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "id.glicole.tawai"
-    // compileSdk = flutter.compileSdkVersion
-    compileSdk {
-        version = release(37)
-    }
+    compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
