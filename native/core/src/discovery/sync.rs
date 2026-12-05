@@ -64,6 +64,7 @@ async fn sync_one_source(
     Ok((added, removed))
 }
 
+#[tracing::instrument(name = "tawai.job.sync_recs", skip_all)]
 pub async fn sync_recs(params: SyncRecsParams<'_>) -> SyncRecsResult {
     let active_keys: HashSet<String> = params
         .included_keys

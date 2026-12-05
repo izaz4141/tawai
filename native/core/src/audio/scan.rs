@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Weak;
+use std::time::Instant;
 
 use image::GenericImageView;
 
@@ -14,6 +15,7 @@ use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, ScanProgress, ScanResult};
 use crate::utils::logger;
 use crate::utils::master_key::KeyBytes;
+use crate::utils::metrics;
 
 fn send_progress(tx: &Option<tokio::sync::watch::Sender<ScanProgress>>, p: ScanProgress) {
     if let Some(tx) = tx {
@@ -239,6 +241,11 @@ async fn insert_track_to_db(
 /// `context` is the live app context handle: parsers that derive paths from
 /// the naming pattern (tawai) read it from the config at every use, so a
 /// pattern change mid-scan is picked up by the next phase.
+#[tracing::instrument(
+    name = "tawai.job.library_scan",
+    skip_all,
+    fields(tawai.scan.force = force)
+)]
 pub async fn run_scan(
     pool: &DatabasePool,
     client: reqwest::Client,
@@ -249,6 +256,9 @@ pub async fn run_scan(
     log_tx: Option<LogSender>,
     context: Weak<AppContext>,
 ) -> ScanResult {
+    let measured = progress.is_some();
+    let started = Instant::now();
+
     let sources: Vec<LibrarySourceInfo> = sources
         .iter()
         .filter(|s| !s.source_type.starts_with("recommendation:"))
@@ -282,6 +292,9 @@ pub async fn run_scan(
                     ..Default::default()
                 },
             );
+            if measured {
+                metrics::record_scan(force, false, result.tracks_found, started.elapsed());
+            }
             return result;
         }
     }
@@ -851,6 +864,10 @@ pub async fn run_scan(
             error: None,
         },
     );
+
+    if measured {
+        metrics::record_scan(force, true, result.tracks_found, started.elapsed());
+    }
 
     result
 }

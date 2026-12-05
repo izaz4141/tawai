@@ -6,6 +6,12 @@ use crate::utils::master_key::KeyBytes;
 
 /// Stores a per-user setting, encrypting the value first when the key holds a
 /// secret.
+#[tracing::instrument(
+    name = "db.user_settings.set_user_setting",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "set_user_setting"),
+    err
+)]
 pub async fn set_user_setting(
     pool: &DatabasePool,
     user_id: &str,
@@ -19,6 +25,11 @@ pub async fn set_user_setting(
 
 /// Reads a single per-user setting, decrypting the value when the key holds a
 /// secret. Returns `None` when the setting is not set.
+#[tracing::instrument(
+    name = "db.user_settings.get_user_setting",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_user_setting")
+)]
 pub async fn get_user_setting(
     pool: &DatabasePool,
     user_id: &str,
@@ -30,6 +41,11 @@ pub async fn get_user_setting(
 }
 
 /// Reads every per-user setting of a user, decrypting secret values.
+#[tracing::instrument(
+    name = "db.user_settings.get_all_user_settings",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_all_user_settings")
+)]
 pub async fn get_all_user_settings(
     pool: &DatabasePool,
     user_id: &str,

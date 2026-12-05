@@ -79,6 +79,11 @@ async fn submit_listen(
     Ok(())
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.scrobble",
+    skip_all,
+    fields(tawai.outbound.service = "listenbrainz", otel.kind = "client")
+)]
 pub async fn scrobble(client: &reqwest::Client, token: &str, track: &TrackInfo) -> Result<()> {
     let now = OffsetDateTime::now_utc();
     let payload = SubmitListensPayload {
@@ -91,6 +96,11 @@ pub async fn scrobble(client: &reqwest::Client, token: &str, track: &TrackInfo) 
     submit_listen(client, token, &payload).await
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.update_now_playing",
+    skip_all,
+    fields(tawai.outbound.service = "listenbrainz", otel.kind = "client")
+)]
 pub async fn update_now_playing(
     client: &reqwest::Client,
     token: &str,
@@ -117,6 +127,11 @@ struct LbTokenValidation {
     error: Option<String>,
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.validate_token",
+    skip_all,
+    fields(tawai.outbound.service = "listenbrainz", otel.kind = "client")
+)]
 pub async fn validate_token(
     client: &reqwest::Client,
     token: &str,
@@ -184,6 +199,11 @@ async fn enrich_mbids(client: &reqwest::Client, mbids: Vec<(String, f64)>) -> Ve
         .collect()
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_recommendations",
+    skip_all,
+    fields(tawai.outbound.service = "listenbrainz", otel.kind = "client")
+)]
 pub async fn fetch_recommendations(
     client: &reqwest::Client,
     token: &str,
@@ -350,6 +370,11 @@ async fn fetch_createdfor_list(
     Ok(body.playlists.into_iter().map(|p| p.playlist).collect())
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_createdfor",
+    skip_all,
+    fields(tawai.outbound.service = "listenbrainz", otel.kind = "client")
+)]
 pub async fn fetch_createdfor(
     client: &reqwest::Client,
     token: &str,

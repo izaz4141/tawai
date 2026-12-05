@@ -45,6 +45,11 @@ async fn acoustid_throttle() {
     }
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.musicbrainz_request",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -> Result<T> {
     let mut last_err = None;
     for attempt in 0..MB_MAX_RETRIES {
@@ -52,12 +57,7 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match client
-            .get(url)
-            .header(header::USER_AGENT, MB_UA)
-            .send()
-            .await
-        {
+        let (status, body) = match musicbrainz_request(client, url).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -69,9 +69,26 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             }
         };
 
-        let status = resp.status();
+        let body_text = match body {
+            Ok(body) => body,
+            Err(e) if is_retryable_status(status) => {
+                last_err = Some(anyhow::anyhow!(
+                    "MusicBrainz response body read failed for URL [{}] (status {}): {}",
+                    url,
+                    status,
+                    e
+                ));
+                continue;
+            }
+            Err(e) => anyhow::bail!(
+                "MusicBrainz API returned {} but reading the response body failed: {}",
+                status,
+                e
+            ),
+        };
+
         if status.is_success() {
-            match resp.json().await {
+            match serde_json::from_str(&body_text) {
                 Ok(body) => return Ok(body),
                 Err(e) => {
                     last_err = Some(anyhow::anyhow!(
@@ -84,7 +101,6 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
             }
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             last_err = Some(anyhow::anyhow!(
                 "MusicBrainz API returned {}: {}",
@@ -105,6 +121,59 @@ async fn mb_get_json<T: DeserializeOwned>(client: &reqwest::Client, url: &str) -
     }))
 }
 
+fn record_response_status(status: reqwest::StatusCode) {
+    let span = tracing::Span::current();
+    span.record("http.response.status_code", i64::from(status.as_u16()));
+    if !status.is_success() {
+        span.record("otel.status_code", "error");
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_success()
+        || status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn send_request(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    match request.send().await {
+        Ok(resp) => Ok(resp),
+        Err(e) => {
+            tracing::Span::current().record("otel.status_code", "error");
+            Err(e)
+        }
+    }
+}
+
+#[tracing::instrument(
+    name = "tawai.outbound.musicbrainz_request_attempt",
+    skip_all,
+    fields(
+        tawai.outbound.service = "musicbrainz",
+        otel.kind = "client",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty
+    )
+)]
+async fn musicbrainz_request(
+    client: &reqwest::Client,
+    url: &str,
+) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
+    let resp = send_request(client.get(url).header(header::USER_AGENT, MB_UA)).await?;
+    let status = resp.status();
+    record_response_status(status);
+    let body = resp.text().await;
+    if body.is_err() {
+        tracing::Span::current().record("otel.status_code", "error");
+    }
+    Ok((status, body))
+}
+
+#[tracing::instrument(
+    name = "tawai.outbound.acoustid_request",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 async fn mb_post_form_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
@@ -116,13 +185,7 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
 
-        let resp = match client
-            .post(url)
-            .header(header::USER_AGENT, MB_UA)
-            .form(form)
-            .send()
-            .await
-        {
+        let (status, body) = match acoustid_request(client, url, form).await {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(anyhow::anyhow!(
@@ -133,9 +196,25 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             }
         };
 
-        let status = resp.status();
+        let body_text = match body {
+            Ok(body) => body,
+            Err(e) if is_retryable_status(status) => {
+                last_err = Some(anyhow::anyhow!(
+                    "AcoustID response body read failed (status {}): {}",
+                    status,
+                    e
+                ));
+                continue;
+            }
+            Err(e) => anyhow::bail!(
+                "AcoustID API returned {} but reading the response body failed: {}",
+                status,
+                e
+            ),
+        };
+
         if status.is_success() {
-            match resp.json().await {
+            match serde_json::from_str(&body_text) {
                 Ok(body) => return Ok(body),
                 Err(e) => {
                     last_err = Some(anyhow::anyhow!("Failed to parse AcoustID response: {}", e));
@@ -144,7 +223,6 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             }
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             last_err = Some(anyhow::anyhow!(
                 "AcoustID API returned {}: {}",
@@ -163,6 +241,37 @@ async fn mb_post_form_json<T: DeserializeOwned>(
             MB_MAX_RETRIES
         )
     }))
+}
+
+#[tracing::instrument(
+    name = "tawai.outbound.acoustid_request_attempt",
+    skip_all,
+    fields(
+        tawai.outbound.service = "acoustid",
+        otel.kind = "client",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty
+    )
+)]
+async fn acoustid_request(
+    client: &reqwest::Client,
+    url: &str,
+    form: &[(&str, &str)],
+) -> reqwest::Result<(reqwest::StatusCode, reqwest::Result<String>)> {
+    let resp = send_request(
+        client
+            .post(url)
+            .header(header::USER_AGENT, MB_UA)
+            .form(form),
+    )
+    .await?;
+    let status = resp.status();
+    record_response_status(status);
+    let body = resp.text().await;
+    if body.is_err() {
+        tracing::Span::current().record("otel.status_code", "error");
+    }
+    Ok((status, body))
 }
 
 fn cover_url(release_id: &str) -> String {
@@ -213,18 +322,27 @@ fn genre_names(genres: Option<&[MusicBrainzGenre]>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[tracing::instrument(
+    name = "tawai.outbound.cover_art_request",
+    skip_all,
+    fields(tawai.outbound.service = "coverartarchive", otel.kind = "client")
+)]
+async fn cover_art_request(client: &reqwest::Client, url: &str) -> bool {
+    matches!(
+        client
+            .head(url)
+            .header(header::USER_AGENT, MB_UA)
+            .send()
+            .await,
+        Ok(resp) if resp.status().is_success()
+    )
+}
+
 async fn find_cover_url(client: &reqwest::Client, releases: &[ReleaseInfo]) -> Option<String> {
     for r in releases {
         let url = cover_url(&r.id);
-        if let Ok(resp) = client
-            .head(&url)
-            .header(header::USER_AGENT, MB_UA)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return Some(url);
-            }
+        if cover_art_request(client, &url).await {
+            return Some(url);
         }
     }
     None
@@ -243,6 +361,11 @@ fn format_acoustid_date(date: AcoustIdDate) -> Option<String> {
 
 /// Look up a Chromaprint fingerprint via the AcoustID API.
 /// Returns a RecordingInfo with the top recording, its artist, and releases.
+#[tracing::instrument(
+    name = "tawai.outbound.lookup_by_fingerprint",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 pub async fn lookup_by_fingerprint(
     client: &reqwest::Client,
     fingerprint: &str,
@@ -371,6 +494,11 @@ pub async fn lookup_by_fingerprint(
 
 /// Search MusicBrainz by text query.
 /// Returns MBSearchInfo with recordings, scores, and full release data.
+#[tracing::instrument(
+    name = "tawai.outbound.lookup_by_query",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MBSearchInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/?query={} AND video:false&fmt=json&limit=15",
@@ -437,6 +565,11 @@ pub async fn lookup_by_query(client: &reqwest::Client, query: &str) -> Result<MB
 }
 
 /// Fetch a release by MusicBrainz ID, including its tracks.
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_release",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result<ReleaseInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/release/{release_id}?inc=recordings+artist-credits+labels+media+release-groups+isrcs+genres&fmt=json"
@@ -582,6 +715,11 @@ pub async fn fetch_release(client: &reqwest::Client, release_id: &str) -> Result
 }
 
 /// Fetch a recording by MusicBrainz MBID along with its releases.
+#[tracing::instrument(
+    name = "tawai.outbound.fetch_recording",
+    skip_all,
+    fields(otel.kind = "internal")
+)]
 pub async fn fetch_recording(client: &reqwest::Client, mbid: &str) -> Result<RecordingInfo> {
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/{mbid}?inc=artists+releases+isrcs&fmt=json"

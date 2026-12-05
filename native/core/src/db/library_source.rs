@@ -74,6 +74,12 @@ fn federated_source_id(source_type: &str, urls: &[String]) -> Option<String> {
     })
 }
 
+#[tracing::instrument(
+    name = "db.library_source.add_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "add_source"),
+    err
+)]
 pub async fn add_source(
     pool: &DatabasePool,
     user_id: &str,
@@ -114,6 +120,12 @@ pub async fn add_source(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.remove_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "remove_source"),
+    err
+)]
 pub async fn remove_source(pool: &DatabasePool, source_id: &str) -> Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_source_sq::remove_source(p, source_id).await,
@@ -121,6 +133,12 @@ pub async fn remove_source(pool: &DatabasePool, source_id: &str) -> Result<bool>
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.list_editable_sources",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_editable_sources"),
+    err
+)]
 pub async fn list_editable_sources(
     pool: &DatabasePool,
     user_id: &str,
@@ -134,6 +152,12 @@ pub async fn list_editable_sources(
         .collect())
 }
 
+#[tracing::instrument(
+    name = "db.library_source.list_accessible_sources",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_accessible_sources"),
+    err
+)]
 pub async fn list_accessible_sources(
     pool: &DatabasePool,
     user_id: &str,
@@ -147,6 +171,12 @@ pub async fn list_accessible_sources(
         .collect())
 }
 
+#[tracing::instrument(
+    name = "db.library_source.list_all_sources",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_all_sources"),
+    err
+)]
 pub async fn list_all_sources(
     pool: &DatabasePool,
     master_key: &KeyBytes,
@@ -159,6 +189,12 @@ pub async fn list_all_sources(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.get_source_by_track_id",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_source_by_track_id"),
+    err
+)]
 pub async fn get_source_by_track_id(
     pool: &DatabasePool,
     track_id: &str,
@@ -174,6 +210,12 @@ pub async fn get_source_by_track_id(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.get_source_by_id",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_source_by_id"),
+    err
+)]
 pub async fn get_source_by_id(
     pool: &DatabasePool,
     source_id: &str,
@@ -191,6 +233,12 @@ pub async fn get_source_by_id(
 
 /// Look up the full library source row backing a track, including access
 /// metadata (`owner_id`, `access_rule`).
+#[tracing::instrument(
+    name = "db.library_source.get_source_info_by_track_id",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_source_info_by_track_id"),
+    err
+)]
 pub async fn get_source_info_by_track_id(
     pool: &DatabasePool,
     track_id: &str,
@@ -206,6 +254,12 @@ pub async fn get_source_info_by_track_id(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.get_source_by_url_and_owner",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_source_by_url_and_owner"),
+    err
+)]
 pub async fn get_source_by_url_and_owner(
     pool: &DatabasePool,
     source_type: &str,
@@ -237,6 +291,12 @@ pub async fn get_source_by_url_and_owner(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.get_urls_for_scan",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_urls_for_scan"),
+    err
+)]
 pub async fn get_urls_for_scan(pool: &DatabasePool, master_key: &KeyBytes) -> Result<Vec<String>> {
     match pool {
         DatabasePool::Sqlite(p) => super::library_source_sq::get_urls_for_scan(p, master_key).await,
@@ -246,6 +306,12 @@ pub async fn get_urls_for_scan(pool: &DatabasePool, master_key: &KeyBytes) -> Re
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.upsert_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "upsert_source"),
+    err
+)]
 pub async fn upsert_source(
     pool: &DatabasePool,
     source_type: &str,
@@ -263,6 +329,12 @@ pub async fn upsert_source(
     }
 }
 
+#[tracing::instrument(
+    name = "db.library_source.touch_source_sync_at",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "touch_source_sync_at"),
+    err
+)]
 pub async fn touch_source_sync_at(pool: &DatabasePool, source_id: &str) -> Result<()> {
     match pool {
         DatabasePool::Sqlite(p) => {

@@ -1,6 +1,12 @@
 use crate::db::database::DatabasePool;
 use crate::signals::download::DownloadRecord;
 
+#[tracing::instrument(
+    name = "db.download.insert_download",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "insert_download"),
+    err
+)]
 pub async fn insert_download(
     pool: &DatabasePool,
     user_id: &str,
@@ -26,6 +32,12 @@ pub async fn insert_download(
     }
 }
 
+#[tracing::instrument(
+    name = "db.download.update_download_state",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "update_download_state"),
+    err
+)]
 pub async fn update_download_state(
     pool: &DatabasePool,
     id: &str,
@@ -46,6 +58,12 @@ pub async fn update_download_state(
     }
 }
 
+#[tracing::instrument(
+    name = "db.download.list_downloads",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "list_downloads"),
+    err
+)]
 pub async fn list_downloads(
     pool: &DatabasePool,
     user_id: &str,
@@ -57,6 +75,12 @@ pub async fn list_downloads(
     }
 }
 
+#[tracing::instrument(
+    name = "db.download.get_download",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_download"),
+    err
+)]
 pub async fn get_download(pool: &DatabasePool, id: &str) -> anyhow::Result<Option<DownloadRecord>> {
     match pool {
         DatabasePool::Sqlite(p) => super::download_sq::get_download(p, id).await,
@@ -64,6 +88,12 @@ pub async fn get_download(pool: &DatabasePool, id: &str) -> anyhow::Result<Optio
     }
 }
 
+#[tracing::instrument(
+    name = "db.download.update_download_filename",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "update_download_filename"),
+    err
+)]
 pub async fn update_download_filename(
     pool: &DatabasePool,
     id: &str,
@@ -79,6 +109,12 @@ pub async fn update_download_filename(
     }
 }
 
+#[tracing::instrument(
+    name = "db.download.get_download_by_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_download_by_source"),
+    err
+)]
 pub async fn get_download_by_source(
     pool: &DatabasePool,
     source: &str,

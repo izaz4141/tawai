@@ -12,6 +12,13 @@ pub enum DatabasePool {
 }
 
 impl DatabasePool {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            DatabasePool::Sqlite(_) => "sqlite",
+            DatabasePool::Postgres(_) => "postgresql",
+        }
+    }
+
     pub async fn close(&self) {
         match self {
             DatabasePool::Sqlite(pool) => {
@@ -108,6 +115,7 @@ impl DatabaseManager {
         self.flush_and_signal().await;
     }
 
+    #[tracing::instrument(name = "tawai.job.database_flush", skip_all)]
     async fn flush_and_signal(&self) {
         self.pool.close().await;
         self.context().operation_signals.database_done.notify_one();

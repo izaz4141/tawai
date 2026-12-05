@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 tawai-core = { path = "../core" }
 init-tracing-opentelemetry = { version = "0.44.0", default-features = false, features = ["tracing_subscriber_ext", "tls-ring"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "grpc-tonic", "reqwest-blocking-client"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter"] }
 axum = { version = "0.8.8", features = ["multipart"] }
 axum-extra = { version = "0.12.5", features = ["cookie", "typed-header"] }

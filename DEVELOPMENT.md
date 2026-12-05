@@ -231,6 +231,24 @@ Core logging goes through `tawai_core::utils::logger`, which forwards to
 Secrets in DTOs are wrapped in `tawai_core::utils::redacted::Redacted<T>`: it
 serialises as the inner value and `Debug`-prints `Redacted(<redacted>)`.
 
+Spans follow a fixed naming convention:
+
+| Prefix | Use |
+| --- | --- |
+| `db.<module>.<operation>` | database dispatchers, `db.system`/`db.operation.name` fields |
+| `tawai.outbound.<operation>` | client calls to MusicBrainz, ListenBrainz, LRCLIB, sources, downloads |
+| `tawai.download.<operation>` | `DownloadClient` facade |
+| `tawai.job.<name>` | background work: `periodic_scan`, `library_scan`, `database_flush`, `sync_recs` |
+
+Every `#[tracing::instrument]` uses `skip_all` and adds only explicit
+`fields(...)`; never record URLs, query strings, tokens, API keys, ids, or file
+paths. `err` is fine on database and job spans, but outbound spans omit it
+because `reqwest`/decode errors can carry URLs or response bodies.
+
+Periodic scans record `tawai.library.scan.duration` and
+`tawai.library.scan.tracks`, but only when a progress watcher is attached
+(manual/user-visible scans); per-import refresh scans stay metric-free.
+
 ## Deployment Modes
 
 | Mode | Platforms | Rust | Database | Communication |

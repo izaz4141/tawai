@@ -32,6 +32,9 @@ services:
       # - TAWAI_OTEL_TRACES_SAMPLER=parentbased_traceidratio
       # - TAWAI_OTEL_TRACES_SAMPLER_ARG=0.1
       # - TAWAI_OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>
+      # - TAWAI_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=${TAWAI_OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:-} # only when metrics go somewhere other than traces
+      # - TAWAI_OTEL_METRIC_EXPORT_INTERVAL=60000 # milliseconds
+      # - TAWAI_OTEL_METRICS_EXPORTER=none # keep traces, disable metric export
     volumes:
       - ./data/downloads:/home/tawai/downloads # Downloaded files storage
       - ./data/config:/home/tawai/config # Global config: config.toml + master.key
