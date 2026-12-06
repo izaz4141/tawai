@@ -36,7 +36,7 @@ RUN fvm flutter build web --wasm
 COPY pubspec.yaml ./assets/docs/pubspec.yaml
 
 # Stage 2: Build Rust server
-FROM rust:alpine AS rust-build
+FROM rust:alpine3.24 AS rust-build
 
 WORKDIR /app
 
@@ -48,11 +48,8 @@ RUN apk add --no-cache \
     make \
     curl \
     clang-dev \
-    clang-libclang
-
-RUN apk add --no-cache \
-    --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community \
-    ffmpeg8-dev
+    clang-libclang \
+    ffmpeg-dev
 
 COPY Cargo.toml Cargo.lock ./
 COPY native ./native
@@ -66,7 +63,7 @@ RUN cargo build --release -p tawai-server && \
     strip /app/target/release/tawai-server
 
 # Stage 3: Final image
-FROM alpine:latest
+FROM alpine:3.24
 
 WORKDIR /app
 
@@ -78,11 +75,8 @@ RUN apk add --no-cache \
     su-exec \
     curl \
     gcompat \
-    tzdata
-
-RUN apk add --no-cache \
-    --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community \
-    ffmpeg8
+    tzdata \
+    ffmpeg
 
 RUN addgroup -g 1000 tawai && \
     adduser -u 1000 -G tawai -D -s /bin/bash tawai && \
