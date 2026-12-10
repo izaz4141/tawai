@@ -4,12 +4,18 @@ mod utils;
 
 use rinf::{dart_shutdown, write_interface};
 use tawai_core::app_context::AppContext;
+use tawai_core::utils::{config, logger, metrics};
 use tokio::spawn;
 
 write_interface!();
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if let Err(error) = config::init_defaults() {
+        logger::error(&format!("failed to install settings schema: {error}"));
+    }
+    metrics::configure();
+
     let client = reqwest::Client::new();
     let context = AppContext::new(client);
 

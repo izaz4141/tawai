@@ -11,7 +11,6 @@ pub mod metrics;
 pub mod paths;
 pub mod playback;
 pub mod redacted;
-pub mod redaction;
 pub mod romajize;
 pub mod scrubber;
 pub mod security;

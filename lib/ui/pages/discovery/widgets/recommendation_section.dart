@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, SectionHeader, EmptyState;
 import 'package:tawai/ui/pages/discovery/widgets/recording_card.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 

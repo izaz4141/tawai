@@ -3,37 +3,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use axum_extra::extract::{
-    CookieJar,
-    cookie::{Cookie, SameSite},
-};
-use time::Duration as TimeDuration;
+use axum_extra::extract::CookieJar;
 
 use crate::utils::security::revoke_refresh_token;
-use crate::utils::server::SharedState;
+use crate::utils::server::{COOKIE_NAMES, SharedState};
 
 fn remove_session_cookies(jar: CookieJar) -> CookieJar {
-    let jwt = Cookie::build(("tawai_jwt", ""))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::ZERO)
-        .build();
-    let csrf = Cookie::build(("tawai_csrf", ""))
-        .path("/")
-        .secure(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::ZERO)
-        .build();
-    let refresh = Cookie::build(("tawai_refresh", ""))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::ZERO)
-        .build();
-    jar.add(jwt).add(csrf).add(refresh)
+    nadeko_server::cookies::clear_session_cookies(jar, COOKIE_NAMES)
 }
 
 #[utoipa::path(

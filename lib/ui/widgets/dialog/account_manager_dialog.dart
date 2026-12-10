@@ -3,10 +3,9 @@ import 'package:flutter/foundation.dart';
 import 'package:tawai/models/account.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/api_service.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 import 'package:tawai/ui/widgets/dialog/add_account_dialog.dart';
 // ignore: unused_import
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 
 class AccountManagerDialog extends StatelessWidget {
   const AccountManagerDialog({super.key});

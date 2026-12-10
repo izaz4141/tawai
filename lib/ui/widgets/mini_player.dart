@@ -1,17 +1,17 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppSnackBar, AppTheme;
 
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/ui/pages/player/player_page.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/ui/widgets/components/cover_image.dart';
 import 'package:tawai/ui/widgets/components/playback_button.dart';
 import 'package:tawai/ui/widgets/components/volume_button.dart';
 import 'package:tawai/ui/widgets/components/seek_bar.dart';
 
 const double kMiniPlayerHeight = 96;
-final ValueNotifier<double> miniPlayerInset = ValueNotifier(0);
+final ValueNotifier<double> miniPlayerInset = AppSnackBar.bottomInset;
 
 class MiniPlayerSpacer extends StatelessWidget {
   const MiniPlayerSpacer({super.key});

@@ -1,10 +1,14 @@
-import 'io_service_base.dart';
-import 'io_service_stub.dart'
-    if (dart.library.io) 'io_service_native.dart'
-    if (dart.library.js_interop) 'io_service_wasm.dart';
+import 'package:nadeko_ui/nadeko_ui.dart';
+import 'package:tawai/utils/io_service/picker.dart';
 
-export 'io_service_base.dart';
+export 'package:nadeko_ui/nadeko_ui.dart'
+    show IOService, PickFileResult, directoryPathFromUri;
 
 class IOServiceFactory {
-  static IOService create() => getIOService();
+  static final IOService _instance = createIOService(
+    picker: createPicker(),
+    settingsPrefix: 'tawai.settings.',
+  );
+
+  static IOService create() => _instance;
 }

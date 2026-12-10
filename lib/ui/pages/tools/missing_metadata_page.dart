@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/ui/widgets/dialog/tag_editor.dart';
 import 'package:tawai/utils/bridge_service.dart';
 

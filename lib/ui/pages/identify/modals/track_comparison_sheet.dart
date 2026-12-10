@@ -7,12 +7,10 @@ import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/ui/pages/identify/controller/identify_controller.dart';
 import 'package:tawai/ui/pages/identify/models/identify_result.dart';
 import 'package:tawai/ui/pages/identify/widgets/comparison_row.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, Sheet, ShimmerWidget;
 import 'package:tawai/ui/widgets/components/cached_network_image.dart';
 import 'package:tawai/ui/widgets/components/editable_cover.dart';
-import 'package:tawai/ui/widgets/components/sheet.dart';
-import 'package:tawai/ui/widgets/components/shimmer.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/settings.dart';
 

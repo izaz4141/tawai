@@ -9,17 +9,22 @@ use crate::utils::security::{JwtResponse, SessionResponse};
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum_extra::extract::{
-    CookieJar,
-    cookie::{Cookie, SameSite},
-};
+use axum_extra::extract::CookieJar;
+use nadeko_server::cookies::{CookieNames, SessionTokens};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tcore::utils::master_key::KeyBytes;
-use time::Duration as TimeDuration;
+
+/// The cookie names and flags Tawai's auth routes use.
+pub const COOKIE_NAMES: CookieNames = CookieNames {
+    jwt: "tawai_jwt",
+    csrf: "tawai_csrf",
+    refresh: "tawai_refresh",
+    secure: true,
+};
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -53,44 +58,27 @@ pub fn secure_compare(a: &str, b: &str) -> bool {
 }
 
 pub fn build_jwt_cookie(jar: CookieJar, jwt: &JwtResponse) -> CookieJar {
-    let jwt_token = Cookie::build(("tawai_jwt", jwt.access_token.expose().clone()))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::seconds(jwt.expires_in as i64))
-        .build();
-    let csrf_token = Cookie::build(("tawai_csrf", jwt.csrf_token.expose().clone()))
-        .path("/")
-        .secure(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::seconds(jwt.expires_in as i64))
-        .build();
-    jar.add(jwt_token).add(csrf_token)
+    nadeko_server::cookies::build_jwt_cookies(
+        jar,
+        COOKIE_NAMES,
+        jwt.expires_in as i64,
+        jwt.access_token.expose(),
+        jwt.csrf_token.expose(),
+    )
 }
 
 pub fn build_session_cookies(jar: CookieJar, session: &SessionResponse) -> CookieJar {
-    let jwt = Cookie::build(("tawai_jwt", session.access_token.expose().clone()))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::seconds(session.expires_in as i64))
-        .build();
-    let csrf = Cookie::build(("tawai_csrf", session.csrf_token.expose().clone()))
-        .path("/")
-        .secure(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::seconds(session.expires_in as i64))
-        .build();
-    let refresh = Cookie::build(("tawai_refresh", session.refresh_token.expose().clone()))
-        .path("/")
-        .secure(true)
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .max_age(TimeDuration::seconds(session.refresh_expires_in as i64))
-        .build();
-    jar.add(jwt).add(csrf).add(refresh)
+    nadeko_server::cookies::build_session_cookies(
+        jar,
+        COOKIE_NAMES,
+        &SessionTokens {
+            access_token: session.access_token.expose(),
+            csrf_token: session.csrf_token.expose(),
+            refresh_token: session.refresh_token.expose(),
+            expires_in: session.expires_in as i64,
+            refresh_expires_in: session.refresh_expires_in as i64,
+        },
+    )
 }
 
 #[derive(Debug)]

@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/utils/system_service.dart';
 
 class AppUpdateDialog extends StatelessWidget {

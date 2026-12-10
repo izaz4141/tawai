@@ -1,8 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/models/fs.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/utils/api_service.dart';
 
 /// A dialog that browses the **server's** filesystem and lets the user select

@@ -5,10 +5,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/services/scan_service.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show LogLevel, log, AppTheme, AlphabetIndexScroller;
 import 'package:tawai/ui/widgets/app_shell.dart';
 import 'package:tawai/ui/widgets/mini_player.dart';
 import 'package:tawai/ui/pages/library/filterable_list.dart';
@@ -18,7 +18,6 @@ import 'package:tawai/ui/pages/library/tabs/artists_tab.dart';
 import 'package:tawai/ui/pages/library/tabs/playlists_tab.dart';
 import 'package:tawai/ui/pages/library/tabs/history_tab.dart';
 import 'package:tawai/ui/widgets/components/library_search_filter.dart';
-import 'package:tawai/ui/widgets/components/alphabet_index_scroller.dart';
 
 class LibraryPage extends StatefulWidget {
   const LibraryPage({super.key});

@@ -1319,7 +1319,7 @@ mod tests {
 
     #[test]
     fn encrypt_url_roundtrip() {
-        let mk = KeyBytes::for_test([0xABu8; 32]);
+        let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         let url = "tawai://192.168.1.5:3000@secretkey?scheme=http&source_id=xyz&foo=bar";
         let enc = encrypt_url(url, &mk);
         assert!(enc.starts_with("tawai://192.168.1.5:3000@NDK:"));
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn encrypt_url_skips_plaintext_and_non_tawai() {
-        let mk = KeyBytes::for_test([0xABu8; 32]);
+        let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         assert_eq!(encrypt_url("/music/path", &mk), "/music/path");
         assert_eq!(
             encrypt_url("tawai://host:8080?source_id=x&scheme=http", &mk),
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[test]
     fn decrypt_url_passthrough_and_legacy() {
-        let mk = KeyBytes::for_test([0xABu8; 32]);
+        let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         assert_eq!(decrypt_url("/music/path", &mk), "/music/path");
         assert_eq!(
             decrypt_url("tawai://host:8080@plainkey?scheme=http", &mk),

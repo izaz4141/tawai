@@ -6,8 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:toml/toml.dart';
 
-import 'package:tawai/utils/platform_service.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, PlatformService, log;
 import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
@@ -122,6 +121,14 @@ class SettingsManager {
   static final serverHost = ValueNotifier<String>('127.0.0.1');
   static final serverPort = ValueNotifier<int>(8181);
   static final currentUser = ValueNotifier<User?>(null);
+
+  /// Platform getters plus remote-host detection for the current [serverHost].
+  static final PlatformService _platform = PlatformService(
+    hostResolver: () => serverHost.value,
+  );
+
+  /// True when the app talks to a server on another host.
+  static bool get isRemote => _platform.isRemote;
 
   static final accounts = ValueNotifier<List<Account>>([]);
   static final Map<ValueNotifier, VoidCallback> _autoSaveListeners = {};
@@ -394,7 +401,7 @@ class SettingsManager {
 
   /// True when this process runs the server itself, so its device config file
   /// is also the server's config file.
-  static bool get _runsLocalServer => !kIsWeb && !PlatformService().isRemote;
+  static bool get _runsLocalServer => !kIsWeb && !isRemote;
 
   // ---------------------------------------------------------------------------
   // Value conversion
@@ -829,18 +836,15 @@ class SettingsManager {
   }
 
   static Future<String> getDatabasePath() async {
-    return _ioService.getDatabasePath();
-  }
-
-  static Future<String> getTorrentPersistencePath() async {
-    return _ioService.getTorrentPersistencePath();
+    final configDir = await _ioService.getConfigDir();
+    return '$configDir/data/tawai.db';
   }
 
   static Future<String> getCurrentUserApiKey() async {
     final user = currentUser.value;
     if (user == null || user.id.isEmpty) return '';
     if (user.apiKey.isNotEmpty) return user.apiKey;
-    if (PlatformService().isRemote) return '';
+    if (isRemote) return '';
     try {
       final users = await BridgeService.instance.listUsers();
       for (final u in users) {
@@ -863,7 +867,7 @@ class SettingsManager {
   }
 
   static Future<String?> regenerateApiKey(String userId) async {
-    if (PlatformService().isRemote) {
+    if (isRemote) {
       final ok = await APIService.instance.regenerateApiKey();
       return ok ? (currentUser.value?.apiKey ?? '') : null;
     }
@@ -892,7 +896,7 @@ class SettingsManager {
     slskdApiKey.value = plainKey;
     if (plainKey.isEmpty) return;
     final payload = nest({'integrations.slskd.api_key': plainKey});
-    if (PlatformService().isRemote) {
+    if (isRemote) {
       await APIService.instance.saveSettings(payload);
       return;
     }
@@ -903,7 +907,7 @@ class SettingsManager {
     nadekodonApiKey.value = plainKey;
     if (plainKey.isEmpty) return;
     final payload = nest({'integrations.nadekodon.api_key': plainKey});
-    if (PlatformService().isRemote) {
+    if (isRemote) {
       await APIService.instance.saveSettings(payload);
       return;
     }
@@ -911,7 +915,7 @@ class SettingsManager {
   }
 
   static Future<void> restartServer() async {
-    if (PlatformService().isRemote) {
+    if (isRemote) {
       await APIService.instance.restartServer();
       return;
     }
@@ -919,7 +923,7 @@ class SettingsManager {
   }
 
   static Future<void> loadFromBackend() async {
-    if (!PlatformService().isRemote) return;
+    if (!isRemote) return;
     final epoch = sessionEpoch;
     // Write the pending changes first, so the reload reflects them.
     await flushPendingSaves();
@@ -1076,7 +1080,7 @@ class SettingsManager {
     serverHost.value = account.host;
     serverPort.value = account.port;
 
-    if (!PlatformService().isRemote) {
+    if (!isRemote) {
       final user = await RinfService.instance.getUserByUsername(
         account.username,
       );

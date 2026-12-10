@@ -4,13 +4,19 @@ use std::time::Duration;
 
 use tawai_core::app_context::AppContext;
 use tawai_core::signals::library::ScanProgress;
-use tawai_core::utils::config::{get_path, set_path};
+use tawai_core::utils::config::{self, get_path, set_path};
 use tawai_core::utils::master_key::{self, KeySource, MasterKeyError};
-use tawai_core::utils::{logger, paths};
+use tawai_core::utils::{logger, metrics, paths};
 
 use tawai_server::utils::{observability, server};
 
 fn main() {
+    if let Err(error) = config::init_defaults() {
+        logger::error(&format!("failed to install settings schema: {error}"));
+        std::process::exit(1);
+    }
+    metrics::configure();
+    observability::configure();
     observability::apply_env_aliases();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -10,7 +10,7 @@ use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::libsources::SourceUrlResolver;
 use crate::signals::tools::{NamingViolation, RenamePreview};
-use crate::utils::config::{AppConfig, DEFAULT_SETTINGS, get_path};
+use crate::utils::config::{AppConfig, defaults, get_path};
 
 /// The default library naming pattern, used everywhere a naming schema is
 /// required but none is configured. May contain subdirectories (`/`).
@@ -18,7 +18,8 @@ use crate::utils::config::{AppConfig, DEFAULT_SETTINGS, get_path};
 /// Derived from the settings schema so the pattern is written down exactly
 /// once, in `assets/docs/settings_schema.toml`.
 pub(crate) static DEFAULT_PATTERN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    get_path(&DEFAULT_SETTINGS, "library.organization.naming_pattern")
+    crate::utils::config::init_defaults().expect("install config defaults");
+    get_path(defaults(), "library.organization.naming_pattern")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string()

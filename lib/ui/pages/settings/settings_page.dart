@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/ui/widgets/app_shell.dart';
 import 'package:tawai/ui/pages/settings/tabs/appearance_tab.dart';
 import 'package:tawai/ui/pages/settings/tabs/playback_tab.dart';

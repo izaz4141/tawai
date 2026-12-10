@@ -4,7 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/byte_cache.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, log;
 
 class AppImageCache {
   static final AppImageCache _instance = AppImageCache._();

@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 
 class AuthConfirmDialog extends StatefulWidget {
   const AuthConfirmDialog({super.key, this.title, this.userId});

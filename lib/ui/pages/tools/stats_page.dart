@@ -2,8 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, SectionHeader;
 import 'package:tawai/utils/bridge_service.dart';
 
 class StatsPage extends StatefulWidget {

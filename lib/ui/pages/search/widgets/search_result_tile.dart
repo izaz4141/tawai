@@ -1,5 +1,5 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/ui/pages/search/search_types.dart';
 import 'package:tawai/utils/helper.dart';
 import 'package:tawai/ui/widgets/components/cached_network_image.dart';
@@ -41,7 +41,7 @@ class SearchResultTile extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
       ),
       subtitle: Text(
-        '${entry.username} · ${formatFileSize(entry.size)}'
+        '${entry.username} · ${formatBytes(entry.size)}'
         ' · ${entry.bitrate} kbps'
         ' · ${entry.extension}',
       ),

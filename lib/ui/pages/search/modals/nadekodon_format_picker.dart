@@ -1,8 +1,7 @@
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/utils/helper.dart';
 
 Future<Map<String, dynamic>?> showNadekodonFormatPicker(
@@ -68,7 +67,7 @@ Future<Map<String, dynamic>?> showNadekodonFormatPicker(
                   ),
                   Text(
                     '${(f['note'] as String?)?.isNotEmpty == true ? '${f['note']} · ' : ''}'
-                    '${f['filesize'] != null ? '${formatFileSize((f['filesize'] as num).toInt())} · ' : ''}'
+                    '${f['filesize'] != null ? '${formatBytes((f['filesize'] as num).toInt())} · ' : ''}'
                     '.${f['ext']}',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: Theme.of(context).colorScheme.onSurfaceVariant,

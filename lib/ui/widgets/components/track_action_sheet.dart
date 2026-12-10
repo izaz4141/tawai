@@ -5,10 +5,9 @@ import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/ui/pages/library/subpages/album/album_detail_page.dart';
 import 'package:tawai/ui/pages/library/subpages/artist/artist_detail_page.dart';
-import 'package:tawai/ui/widgets/components/sheet.dart';
 import 'package:tawai/ui/widgets/components/cover_image.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, Sheet, SheetActionItem;
 import 'package:tawai/ui/widgets/components/download_track_sheet.dart';
 import 'package:tawai/ui/widgets/components/track_info_sheet.dart';
 import 'package:tawai/ui/widgets/dialog/tag_editor.dart';

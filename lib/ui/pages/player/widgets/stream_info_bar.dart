@@ -3,8 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/models/stream_info.dart';
 import 'package:tawai/services/playback_service.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/sheet.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, Sheet;
 
 /// Compact, tappable line showing how the current track is being played.
 ///

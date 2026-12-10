@@ -1,5 +1,5 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 
 class ActionButtons extends StatelessWidget {
   final bool fingerprinting;

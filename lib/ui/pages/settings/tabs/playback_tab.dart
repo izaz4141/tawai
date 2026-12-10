@@ -1,9 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/list_slider.dart';
-import 'package:tawai/ui/widgets/components/list_switch.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, SectionHeader, ListSlider, ListSwitch;
 import 'package:tawai/utils/settings.dart';
 
 class SettingsPlaybackTab extends StatefulWidget {

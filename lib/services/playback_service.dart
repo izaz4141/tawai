@@ -9,13 +9,13 @@ import 'package:synchronized/synchronized.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/models/stream_info.dart';
 import 'package:tawai/ui/app.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/image_cache.dart';
 import 'package:tawai/utils/rinf_service.dart';
 import 'package:tawai/utils/settings.dart' show SettingsManager;
 import 'package:tawai/utils/helper.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show LogLevel, log, AppSnackBar, SnackType;
 
 import 'audio_handler.dart';
 

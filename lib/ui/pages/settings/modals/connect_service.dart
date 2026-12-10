@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, AppSnackBar, SnackType;
 
 class ConnectServiceDialog extends StatefulWidget {
   /// Input tuple order: (label, helperText, obscureText, initialValue?)

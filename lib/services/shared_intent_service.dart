@@ -7,7 +7,7 @@ import 'package:flutter_sharing_intent/model/sharing_file.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/models/audio_format.dart';
 import 'package:tawai/utils/io_service/io_service.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, log;
 
 /// Receives audio files shared from other Android apps via the system share
 /// sheet or "Open with" and hands them to the player.

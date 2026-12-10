@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, SectionHeader;
 import 'package:tawai/utils/system_service.dart';
 
 class SystemDeps extends StatelessWidget {

@@ -1,12 +1,15 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/list_switch.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
-import 'package:tawai/ui/widgets/dialog/permission_dialog.dart';
-import 'package:tawai/ui/widgets/components/list_button.dart';
-import 'package:tawai/utils/platform_service.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show
+        AppTheme,
+        SectionHeader,
+        PermissionDialog,
+        ListSwitch,
+        ListButton,
+        ListButtonType,
+        PlatformService;
 import 'package:tawai/utils/settings.dart';
 
 class SettingsSystemTab extends StatefulWidget {
