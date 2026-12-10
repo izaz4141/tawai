@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/ui/pages/library/filterable_list.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 
 class LibraryFilterDialog extends StatefulWidget {
   final LibraryFilters filters;

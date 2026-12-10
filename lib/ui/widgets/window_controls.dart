@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' as nadeko;
 import 'package:tawai/utils/window_service.dart';
 
 class WindowControls extends StatefulWidget {
@@ -68,57 +69,22 @@ class _WindowControlsState extends State<WindowControls> {
     }
   }
 
-  Widget _buildButton({
-    required IconData icon,
-    required VoidCallback onPressed,
-    Color? hoverColor,
-    required ColorScheme colors,
-  }) {
-    return InkWell(
-      onTap: onPressed,
-      hoverColor: hoverColor ?? colors.onSurface.withAlpha(26),
-      child: SizedBox(
-        width: kToolbarHeight,
-        height: kToolbarHeight,
-        child: Icon(icon, color: colors.onSurface),
-      ),
-    );
+  void _toggleMaximize() {
+    final service = WindowService.instance;
+    if (_isMaximized) {
+      service.unmaximize(id: widget.windowId);
+    } else {
+      service.maximize(id: widget.windowId);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final service = WindowService.instance;
-
-    return Row(
-      children: [
-        _buildButton(
-          icon: Icons.minimize_rounded,
-          onPressed: () => service.minimize(id: widget.windowId),
-          colors: colors,
-        ),
-        _buildButton(
-          icon: _isMaximized
-              ? Icons.filter_none_rounded
-              : Icons.crop_square_rounded,
-          onPressed: () {
-            if (_isMaximized) {
-              service.unmaximize(id: widget.windowId);
-            } else {
-              service.maximize(id: widget.windowId);
-            }
-          },
-          colors: colors,
-        ),
-        _buildButton(
-          icon: Icons.close_rounded,
-          onPressed: () {
-            service.close(id: widget.windowId);
-          },
-          hoverColor: colors.error.withAlpha(26),
-          colors: colors,
-        ),
-      ],
+    return nadeko.WindowControls(
+      isMaximized: _isMaximized,
+      onMinimize: () => WindowService.instance.minimize(id: widget.windowId),
+      onToggleMaximize: _toggleMaximize,
+      onClose: () => WindowService.instance.close(id: widget.windowId),
     );
   }
 }

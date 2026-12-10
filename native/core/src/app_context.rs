@@ -15,9 +15,10 @@ use crate::db::{account, database::DatabaseManager, library_source, user_setting
 use crate::discovery::sync::{SyncRecsParams, sync_recs};
 use crate::signals::library::ScanProgress;
 use crate::utils::config::{
-    AppConfig, DEFAULT_SETTINGS, config_file_mtime, config_to_toml, environment_server_port,
-    get_path, get_path_mut, is_local_host, is_unusable_config, load_config, load_default_config,
-    merge_into, path_is_secret, readonly_default_config, remove_path, set_path, strip_paths,
+    AppConfig, config_file_mtime, config_to_toml, defaults, environment_server_port, get_path,
+    get_path_mut, is_local_host, is_unusable_config, load_config, load_default_config,
+    merge_config, path_is_secret, readonly_default_config, remove_path, schema, set_path,
+    strip_paths,
 };
 use crate::utils::master_key::{KeyBytes, MasterKey, MasterKeyError, MasterKeySlot};
 use crate::utils::{cache, logger};
@@ -353,15 +354,16 @@ impl AppContext {
 
     /// Merges `partial` into the current config and persists it.
     ///
-    /// Objects merge recursively, arrays replace wholesale (saved accounts keep
-    /// a stored API key when the incoming account omits or blanks it), and
-    /// `null` resets a path to its schema default. An empty string for a secret
-    /// path is dropped, so a partial save can't wipe a stored credential.
+    /// Objects merge recursively, arrays replace wholesale except saved
+    /// accounts, which keep a stored API key when the incoming account omits
+    /// or blanks it, and `null` resets a path to its schema default. An empty
+    /// string for a secret path is dropped, so a partial save can't wipe a
+    /// stored credential.
     pub async fn update_config(&self, partial: &serde_json::Value) -> Result<()> {
         let current = self.cfg().await.value.clone();
 
         let mut incoming = partial.clone();
-        for (path, spec) in &crate::utils::config::SCHEMA.entries {
+        for (path, spec) in &schema().entries {
             if !spec.secret {
                 continue;
             }
@@ -374,7 +376,7 @@ impl AppContext {
             }
         }
 
-        let mut cfg = merge_into(&current, &incoming, &DEFAULT_SETTINGS);
+        let mut cfg = merge_config(&current, &incoming, defaults());
 
         // When the server port changes on a local host, keep every local
         // account's port in sync so saved accounts still match the server. An
@@ -618,6 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_config_omits_saved_account_api_keys_after_decryption() {
+        crate::utils::config::init_defaults().expect("install config defaults");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("config.toml");
         let context = AppContext::new(reqwest::Client::new());

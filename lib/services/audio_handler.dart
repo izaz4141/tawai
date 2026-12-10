@@ -8,11 +8,10 @@ import 'package:just_audio/just_audio.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
-import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/app_lifecycle.dart';
 import 'package:tawai/utils/image_cache.dart';
 import 'package:tawai/utils/io_service/io_service.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, PlatformService, log;
 import 'package:tawai/utils/helper.dart';
 import 'package:tawai/utils/window_service.dart';
 

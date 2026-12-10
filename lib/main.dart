@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show LogLevel, LogService, PlatformService, log, logLevelFromString;
 import 'package:rinf/rinf.dart';
 import 'package:tawai/models/account.dart';
 import 'package:tawai/models/user.dart';
@@ -18,9 +20,6 @@ import 'package:tawai/utils/cli_args.dart';
 import 'package:tawai/utils/file_association_service.dart';
 import 'package:tawai/utils/helper.dart';
 import 'package:tawai/utils/io_service/io_service.dart';
-import 'package:tawai/utils/log_service.dart';
-import 'package:tawai/utils/logger.dart';
-import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/rinf_service.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/single_instance.dart';
@@ -41,14 +40,12 @@ Future<void> main(List<String> args) async {
       });
 
       if (!kIsWeb) {
-        await LogService.init();
-        await initializeRust(assignRustSignal);
-        initRustSignalLogger();
-      }
-
-      if (!kIsWeb) {
-        await cleanupOldFiles();
         final io = IOServiceFactory.create();
+        await LogService.init(io: io);
+        await initializeRust(assignRustSignal);
+        _initRustSignalLogger();
+
+        await cleanupOldFiles();
         final home = await io.getConfigDir();
         final deviceId = await getDeviceId();
         if (!await BridgeService.instance.setTawaiHome(home, deviceId)) {
@@ -268,4 +265,10 @@ Future<void> _resolveCurrentUser() async {
       return;
     }
   }
+}
+
+void _initRustSignalLogger() {
+  BridgeService.instance.logSignal.listen((signal) {
+    log(signal.message, level: logLevelFromString(signal.level));
+  });
 }

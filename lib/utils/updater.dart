@@ -3,12 +3,12 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, compareVersions, log;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:archive/archive_io.dart';
 
 import 'package:tawai/utils/bridge_service.dart';
-import 'package:tawai/utils/logger.dart';
 import 'package:tawai/utils/app_lifecycle.dart';
 import 'package:tawai/utils/system_service.dart';
 
@@ -34,13 +34,11 @@ Future<VersionInfo?> checkForUpdate({bool checkNightly = false}) async {
       return null;
     }
 
-    final compareResult = await BridgeService.instance.compareVersions([
+    final compareResult = compareVersions(
       latestVersion.version!,
       "${currentVersion.version}+${currentVersion.buildNumber}",
-    ]);
-    if (compareResult == latestVersion.version! &&
-        compareResult !=
-            "${currentVersion.version}+${currentVersion.buildNumber}") {
+    );
+    if (compareResult > 0) {
       String targetName = '';
       if (!kIsWeb) {
         targetName = Platform.isWindows ? _windowsZipName : _appImageName;

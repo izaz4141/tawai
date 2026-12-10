@@ -7,12 +7,11 @@ import 'package:flutter/foundation.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 
 import 'package:tawai/utils/io_service/io_service.dart';
-import 'package:tawai/utils/platform_service.dart';
 
 import 'package:tawai/utils/bindings_json.dart';
 import 'package:tawai/utils/helper.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, log;
 import 'package:tawai/utils/system_service.dart';
 import 'package:tawai/models/fs.dart';
 import 'package:tawai/models/stream_info.dart';
@@ -57,7 +56,7 @@ class APIService {
       }
     } else {
       final apiKey = SettingsManager.currentUser.value?.apiKey ?? '';
-      if (PlatformService().isRemote && apiKey.isNotEmpty) {
+      if (SettingsManager.isRemote && apiKey.isNotEmpty) {
         headers['X-API-Key'] = apiKey;
       } else {
         if (_jwt.isNotEmpty) {
@@ -350,7 +349,7 @@ class APIService {
   /// Polling only makes sense once a session is usable: the server is remote
   /// and the user is logged in, or the hub is embedded locally (no login).
   bool get _shouldPoll =>
-      SettingsManager.isLoggedIn.value || !PlatformService().isRemote;
+      SettingsManager.isLoggedIn.value || !SettingsManager.isRemote;
 
   void _startPolling() {
     _timer?.cancel();

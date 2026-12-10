@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/utils/helper.dart';
 
 class DownloadTile extends StatelessWidget {
@@ -43,7 +43,7 @@ class DownloadTile extends StatelessWidget {
               LinearProgressIndicator(value: progress),
               SizedBox(height: AppTheme.spaceXS / 2),
               Text(
-                '${formatFileSize(downloaded)} / ${formatFileSize(totalSize)}',
+                '${formatBytes(downloaded)} / ${formatBytes(totalSize)}',
                 style: textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                 ),

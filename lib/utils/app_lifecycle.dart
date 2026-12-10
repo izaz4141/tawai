@@ -1,94 +1,40 @@
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
-import 'package:tray_manager/tray_manager.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' as nadeko;
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/single_instance.dart';
 import 'package:tawai/utils/window_service.dart';
 
-class _TrayController {
-  TrayIcon? _icon;
-  Menu? _menu;
+void _showWindow() => WindowService.instance.focusWindow();
 
-  Future<void> init() async {
-    if (kIsWeb || _icon != null) return;
+final nadeko.AppLifecycle _lifecycle = nadeko.AppLifecycle(
+  flushPendingSaves: SettingsManager.flushPendingSaves,
+  forceCloseWindow: () async => WindowService.instance.forceClose(),
+  tray: nadeko.TrayService(
+    config: nadeko.TrayConfig(
+      appId: 'id.glicole.tawai',
+      tooltip: 'Tawai',
+      iconWindows: 'assets/icons/tawai-filled.png',
+      iconOther: 'assets/icons/tawai-filled.svg',
+      actions: [
+        nadeko.TrayAction(id: 'show', label: 'Show', onSelected: _showWindow),
+        nadeko.TrayAction(id: 'close', label: 'Close', onSelected: closeApp),
+      ],
+      onIconClicked: _showWindow,
+    ),
+  ),
+  disposeSingleInstance: SingleInstance.dispose,
+);
 
-    final icon = TrayIcon.createWithIdentifier("id.glicole.tawai");
-    if (icon == null) return;
-    _icon = icon;
+Future<void> initTray() => _lifecycle.initTray();
 
-    final image = ImageAsset.fromAsset(
-      Platform.isWindows
-          ? 'assets/icons/tawai-filled.png'
-          : 'assets/icons/tawai-filled.svg',
-    );
-    if (image != null) {
-      icon.icon = image;
-    }
-
-    icon.setTooltip('Tawai');
-
-    final menu = Menu.create();
-    if (menu != null) {
-      final showItem = MenuItem.createWithLabelAndType(
-        'Show',
-        MenuItemType.normal,
-      );
-      final exitItem = MenuItem.createWithLabelAndType(
-        'Close',
-        MenuItemType.normal,
-      );
-
-      showItem?.addListener((event) {
-        if (event is MenuItemClickedEvent) _showWindow();
-      });
-      exitItem?.addListener((event) async {
-        if (event is MenuItemClickedEvent) await closeApp();
-      });
-
-      menu.addItem(showItem);
-      menu.addItem(exitItem);
-      icon.setContextMenu(menu);
-      _menu = menu;
-    }
-
-    icon.setContextMenuTrigger(ContextMenuTrigger.rightClicked);
-    icon.addListener((event) {
-      if (event is TrayIconClickedEvent) _showWindow();
-    });
-    icon.setVisible(true);
-  }
-
-  Future<void> dispose() async {
-    if (kIsWeb) return;
-    _icon?.dispose();
-    _menu?.dispose();
-    _icon = null;
-    _menu = null;
-  }
-
-  void _showWindow() {
-    final window = WindowService.instance;
-    window.focusWindow();
-  }
-}
-
-final _tray = _TrayController();
-
-Future<void> initTray() => _tray.init();
-
-Future<void> removeTray() => _tray.dispose();
+Future<void> removeTray() => _lifecycle.removeTray();
 
 Future<void> cleanupIntegrations() async {
   if (kIsWeb) return;
-  await SingleInstance.dispose();
-  await removeTray();
+  await _lifecycle.cleanupIntegrations();
 }
 
 Future<void> closeApp() async {
   if (kIsWeb) return;
-  // Write everything still pending before the window goes away.
-  await SettingsManager.flushPendingSaves();
-  await cleanupIntegrations();
-  WindowService.instance.forceClose();
+  await _lifecycle.closeApp();
 }

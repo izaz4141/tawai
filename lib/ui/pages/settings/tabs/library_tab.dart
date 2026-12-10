@@ -4,18 +4,21 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/services/scan_service.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
-import 'package:tawai/ui/widgets/components/list_dropdown.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
-import 'package:tawai/ui/widgets/components/list_switch.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show
+        AppTheme,
+        SectionHeader,
+        AppSnackBar,
+        SnackType,
+        EmptyState,
+        ListDropdown,
+        ListSwitch;
 import 'package:tawai/ui/widgets/dialog/naming_format.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/listenbrainz_state.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/models/recommendation_source.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
 
 class SettingsLibraryTab extends StatefulWidget {
   const SettingsLibraryTab({super.key});

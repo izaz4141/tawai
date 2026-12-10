@@ -3,9 +3,8 @@ import 'package:tawai/models/account.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
-import 'package:tawai/ui/widgets/components/password_text_field.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, PasswordTextField;
 import 'package:tawai/ui/widgets/dialog/auth_confirm_dialog.dart';
 import 'package:tawai/utils/helper.dart';
 

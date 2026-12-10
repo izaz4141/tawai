@@ -1,15 +1,14 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, PlatformService;
 import 'package:tawai/ui/pages/logs/logs_page.dart';
 import 'package:tawai/ui/pages/licenses/licenses_page.dart';
 import 'package:tawai/ui/pages/system/modal/app_update.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/updater.dart';
 import 'package:tawai/utils/system_service.dart';
-import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/api_service.dart';
 
 import 'package:package_info_plus/package_info_plus.dart';
@@ -36,7 +35,7 @@ class _SystemAppState extends State<SystemApp> {
   void initState() {
     super.initState();
     _checkForUpdates();
-    if (PlatformService().isRemote) {
+    if (SettingsManager.isRemote) {
       SystemService().getServerVersion();
     }
     SettingsManager.checkNightly.addListener(_checkForUpdates);
@@ -129,7 +128,7 @@ class _SystemAppState extends State<SystemApp> {
           Text('Tawai', style: textTheme.titleLarge),
           SizedBox(height: AppTheme.spaceSM),
           _buildVersionInfo(context, textTheme),
-          if (PlatformService().isRemote) ...[
+          if (SettingsManager.isRemote) ...[
             SizedBox(height: AppTheme.spaceSM),
             Text(
               'Remote Version: ${APIService.serverVersion.value ?? "Unknown"}',

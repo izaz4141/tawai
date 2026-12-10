@@ -6,13 +6,17 @@ import 'package:flutter/services.dart';
 
 import 'package:tawai/models/user.dart';
 import 'package:tawai/ui/pages/settings/modals/connect_service.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
-import 'package:tawai/ui/widgets/components/list_button.dart';
-import 'package:tawai/ui/widgets/components/list_switch.dart';
-import 'package:tawai/ui/widgets/components/list_text_field.dart';
-import 'package:tawai/ui/widgets/components/section_header.dart';
-import 'package:tawai/ui/widgets/components/spin_box.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show
+        AppTheme,
+        AppSnackBar,
+        SnackType,
+        ListTextField,
+        SectionHeader,
+        ListButton,
+        ListButtonType,
+        ListSwitch,
+        SpinBox;
 import 'package:tawai/ui/widgets/dialog/db_account_manager_dialog.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/bridge_service.dart';

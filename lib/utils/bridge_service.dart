@@ -6,7 +6,6 @@ import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/models/editable_tag_data.dart';
 import 'package:tawai/models/stream_info.dart';
 import 'package:tawai/services/playback_service.dart';
-import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/utils/rinf_service.dart';
 import 'package:tawai/utils/settings.dart';
@@ -20,7 +19,7 @@ class BridgeService {
   /// Pages showing library data listen to this to reload.
   static final libraryChanged = ValueNotifier<int>(0);
 
-  bool get _isRemote => PlatformService().isRemote;
+  bool get _isRemote => SettingsManager.isRemote;
 
   // ---------------------------------------------------------------------------
   // Crypt

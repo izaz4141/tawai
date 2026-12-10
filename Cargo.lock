@@ -2682,6 +2682,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "nadeko-core"
+version = "0.1.0"
+source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.2#56039fd209110842dd9d001db7966345cf7d8cb1"
+dependencies = [
+ "aes",
+ "aes-gcm-siv",
+ "anyhow",
+ "argon2",
+ "config",
+ "fpe",
+ "hex",
+ "jsonwebtoken",
+ "opentelemetry",
+ "percent-encoding",
+ "regex",
+ "reqwest 0.12.28",
+ "secrets",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "utoipa",
+ "zeroize",
+]
+
+[[package]]
+name = "nadeko-server"
+version = "0.1.0"
+source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.2#56039fd209110842dd9d001db7966345cf7d8cb1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "axum-extra",
+ "form_urlencoded",
+ "forwarded-header-value",
+ "governor",
+ "init-tracing-opentelemetry",
+ "ipnet",
+ "nadeko-core",
+ "opentelemetry-otlp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tower_governor",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+]
+
+[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5063,6 +5120,7 @@ dependencies = [
  "jsonwebtoken",
  "lindera",
  "lofty",
+ "nadeko-core",
  "openssl",
  "opentelemetry",
  "percent-encoding",
@@ -5106,6 +5164,8 @@ dependencies = [
  "ipnet",
  "jsonwebtoken",
  "mime",
+ "nadeko-core",
+ "nadeko-server",
  "opentelemetry-otlp",
  "reqwest 0.12.28",
  "serde",

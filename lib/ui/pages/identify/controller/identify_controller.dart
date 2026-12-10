@@ -6,7 +6,7 @@ import 'package:tawai/ui/pages/identify/models/identify_session.dart';
 import 'package:tawai/ui/pages/identify/models/identify_result.dart';
 import 'package:tawai/ui/pages/identify/utils/identify_helpers.dart';
 import 'package:tawai/utils/bridge_service.dart';
-import 'package:tawai/utils/logger.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show LogLevel, log;
 import 'package:tawai/utils/settings.dart';
 
 class IdentifyController extends ChangeNotifier {

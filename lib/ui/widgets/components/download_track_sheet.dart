@@ -5,10 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
-import 'package:tawai/ui/widgets/components/sheet.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, EmptyState, Sheet;
 import 'package:tawai/ui/widgets/components/cover_image.dart';
 import 'package:tawai/ui/pages/search/search_types.dart';
 import 'package:tawai/ui/pages/search/widgets/search_result_tile.dart';

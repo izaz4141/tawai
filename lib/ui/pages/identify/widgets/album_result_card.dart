@@ -8,7 +8,7 @@ import 'package:tawai/ui/pages/identify/modals/track_comparison_sheet.dart';
 import 'package:tawai/ui/pages/identify/utils/identify_helpers.dart';
 import 'package:tawai/ui/pages/identify/widgets/album_track_row.dart';
 import 'package:tawai/ui/pages/identify/widgets/release_picker_dialog.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/ui/widgets/components/track_info_sheet.dart';
 import 'package:tawai/ui/widgets/dialog/search_lyrics.dart';
 import 'package:tawai/utils/bridge_service.dart';

@@ -6,9 +6,8 @@ import 'package:tawai/ui/pages/identify/controller/identify_controller.dart';
 import 'package:tawai/ui/pages/identify/widgets/left_panel.dart';
 import 'package:tawai/ui/pages/identify/widgets/release_picker_dialog.dart';
 import 'package:tawai/ui/pages/identify/widgets/right_panel.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, EmptyState;
 import 'package:tawai/ui/widgets/dialog/identify_dialog.dart';
 
 class IdentifyPage extends StatefulWidget {

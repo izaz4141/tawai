@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 tawai-core = { path = "../core" }
+nadeko-core = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.2" }
+nadeko-server = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.2" }
 init-tracing-opentelemetry = { version = "0.44.0", default-features = false, features = ["tracing_subscriber_ext", "tls-ring"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "grpc-tonic", "reqwest-blocking-client"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter"] }

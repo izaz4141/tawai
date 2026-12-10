@@ -1,6 +1,8 @@
 use std::env;
 use std::sync::OnceLock;
 
+use nadeko_core::Paths;
+
 static TAWAI_HOME: OnceLock<String> = OnceLock::new();
 
 pub fn tawai_home() -> &'static String {
@@ -40,20 +42,24 @@ fn resolve_home(requested: &str, env_home: Option<&str>) -> Result<String, Strin
     Ok(requested.to_string())
 }
 
+fn paths() -> Paths {
+    Paths::new(tawai_home().as_str())
+}
+
 pub fn master_key_path() -> String {
-    format!("{}/config/master.key", tawai_home())
+    paths().master_key_path().to_string_lossy().into_owned()
 }
 
 pub fn config_path() -> String {
-    format!("{}/config/config.toml", tawai_home())
+    paths().config_path().to_string_lossy().into_owned()
 }
 
 pub fn data_dir() -> String {
-    format!("{}/data", tawai_home())
+    paths().data_dir().to_string_lossy().into_owned()
 }
 
 pub fn downloads_dir() -> String {
-    format!("{}/downloads", tawai_home())
+    paths().downloads_dir().to_string_lossy().into_owned()
 }
 
 #[cfg(test)]

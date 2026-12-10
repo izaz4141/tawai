@@ -1,10 +1,15 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
-import 'package:tawai/utils/log_service.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show
+        AppSnackBar,
+        AppTheme,
+        LogEntry,
+        LogLevel,
+        LogService,
+        SnackType,
+        EmptyState;
 
 class LogsPage extends StatefulWidget {
   const LogsPage({super.key});

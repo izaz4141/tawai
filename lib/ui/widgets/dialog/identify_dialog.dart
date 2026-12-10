@@ -4,10 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/ui/pages/identify/utils/identify_helpers.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
-import 'package:tawai/ui/widgets/app_snackbar.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AppSnackBar, SnackType, EmptyState;
 import 'package:tawai/ui/widgets/components/cached_network_image.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/utils/helper.dart';
 

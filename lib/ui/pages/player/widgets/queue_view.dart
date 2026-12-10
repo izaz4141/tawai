@@ -5,9 +5,8 @@ import 'package:just_audio/just_audio.dart';
 
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/ui/widgets/components/cover_image.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 import 'package:tawai/utils/helper.dart';
 
 const double kQueueTileHeight = AppTheme.spaceSM * 10;

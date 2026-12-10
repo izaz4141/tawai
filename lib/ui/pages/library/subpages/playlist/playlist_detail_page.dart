@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
 import 'package:tawai/services/playback_service.dart';
 import 'package:tawai/ui/pages/library/subpages/playlist/playlist_header.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show EmptyState;
 import 'package:tawai/ui/widgets/components/track_list_tile.dart';
 import 'package:tawai/ui/widgets/mini_player.dart';
 import 'package:tawai/utils/bridge_service.dart';

@@ -2,7 +2,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/ui/widgets/components/cached_network_image.dart';
 
 /// Prompts the user for an image URL. Returns the validated `http(s)` URL or

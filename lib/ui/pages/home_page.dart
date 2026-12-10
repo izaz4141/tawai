@@ -1,9 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 
-import 'package:tawai/utils/platform_service.dart';
 import 'package:tawai/utils/window_service.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, PlatformService;
 import 'package:tawai/ui/widgets/window_controls.dart';
 import 'package:tawai/ui/widgets/app_drawer.dart';
 import 'package:tawai/ui/widgets/mini_player.dart';

@@ -1,9 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, AlphabetIndexScroller, EmptyState;
 import 'package:tawai/ui/pages/library/subpages/playlist/playlist_detail_page.dart';
-import 'package:tawai/ui/widgets/components/alphabet_index_scroller.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 import 'package:tawai/ui/widgets/mini_player.dart';
 
 class LibraryPlaylistsTab extends StatelessWidget {

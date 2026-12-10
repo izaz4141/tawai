@@ -5,12 +5,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart'
+    show AppTheme, PermissionDialog, PlatformService;
 import 'package:tawai/ui/pages/home_page.dart';
 import 'package:tawai/ui/pages/login/login_page.dart';
-import 'package:tawai/ui/widgets/dialog/permission_dialog.dart';
 import 'package:tawai/utils/settings.dart';
-import 'package:tawai/utils/platform_service.dart';
 
 import 'package:rinf/rinf.dart';
 

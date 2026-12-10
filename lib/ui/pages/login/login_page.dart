@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme;
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/utils/api_service.dart';
 import 'package:tawai/ui/widgets/dialog/account_manager_dialog.dart';

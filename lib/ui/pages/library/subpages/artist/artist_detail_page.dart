@@ -2,12 +2,11 @@ import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:tawai/src/bindings/bindings.dart';
-import 'package:tawai/ui/theme/app_theme.dart';
+import 'package:nadeko_ui/nadeko_ui.dart' show AppTheme, EmptyState;
 import 'package:tawai/ui/pages/library/subpages/album/album_detail_page.dart';
 import 'package:tawai/ui/pages/library/modal/album_action_sheet.dart';
 import 'package:tawai/ui/pages/library/subpages/artist/artist_header.dart';
 import 'package:tawai/ui/widgets/components/album_card.dart';
-import 'package:tawai/ui/widgets/components/empty_state.dart';
 import 'package:tawai/ui/widgets/mini_player.dart';
 import 'package:tawai/utils/bridge_service.dart';
 import 'package:tawai/services/playback_service.dart';
