@@ -3,7 +3,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::signals::playback::PlaybackRecord;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::master_key::KeyBytes;
 
 pub async fn record_playback(
     pool: &PgPool,

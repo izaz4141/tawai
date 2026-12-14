@@ -1,10 +1,10 @@
-use crate::utils::security::create_jwt_response;
 use crate::utils::server::{SharedState, build_jwt_cookie};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use axum_extra::extract::CookieJar;
+use nadeko_server::auth::create_jwt_response;
 use tawai_core::signals::account::UpdateAccountRequest;
 use tawai_core::utils::account::{AccountError, update_user};
 
@@ -36,7 +36,7 @@ pub async fn handle_update_account(
 
     match update_user(&db, &mk, &payload).await {
         Ok(response) => {
-            let jwt_response = match create_jwt_response(&state, &payload.operator_user_id).await {
+            let jwt_response = match create_jwt_response(&state.auth, &payload.operator_user_id) {
                 Ok(res) => res,
                 Err(e) => {
                     tawai_core::utils::logger::error(&format!("Failed to refresh JWT: {}", e));

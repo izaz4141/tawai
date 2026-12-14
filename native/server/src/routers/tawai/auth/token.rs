@@ -1,9 +1,9 @@
-use crate::utils::security::{SessionResponse, create_session_response};
 use crate::utils::server::SharedState;
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use nadeko_server::auth::{SessionResponse, create_session_response};
 
 /// Issues a session for a caller already authenticated by its API key. The key
 /// is exchanged once, so it never has to be sent on every request; the
@@ -23,7 +23,7 @@ pub async fn handle_token(
     State(state): State<SharedState>,
     Extension(user_id): Extension<String>,
 ) -> impl IntoResponse {
-    match create_session_response(&state, &user_id).await {
+    match create_session_response(&state.auth, &user_id).await {
         Ok(session) => Json(session).into_response(),
         Err(e) => {
             tawai_core::utils::logger::error(&format!(

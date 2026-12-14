@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use tawai_core::utils::redacted;
+use nadeko_core::redacted;
 
 /// A secret string that serialises exactly like [`std::string::String`] but
 /// never prints its contents through [`std::fmt::Debug`].

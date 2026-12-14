@@ -18,9 +18,9 @@ use crate::signals::library::{
     LibrarySourceInfo, ListLibrarySourcesResponse, ListTracksResponse, TrackInfo,
 };
 use crate::tools::rename::{config_naming_pattern, dest_from_root};
-use crate::utils::config::AppConfig;
 use crate::utils::logger;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::config::AppConfig;
+use nadeko_core::master_key::KeyBytes;
 
 // ── Remote connection ─────────────────────────────────────────────────
 

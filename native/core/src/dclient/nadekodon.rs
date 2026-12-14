@@ -7,7 +7,7 @@ use tokio::time::{Duration, sleep};
 use crate::db;
 use crate::db::database::DatabasePool;
 use crate::signals::download::{DlGlance, DlListResponse, DlSearchItem, DlSearchResponse};
-use crate::utils::config::AppConfig;
+use nadeko_core::config::AppConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -296,11 +296,11 @@ impl NadekodonClient {
     }
 
     pub fn from_config(cfg: &AppConfig, client: &reqwest::Client) -> Result<Self> {
-        let url = crate::utils::config::get_path(&cfg.value, "integrations.nadekodon.url")
+        let url = nadeko_core::config::get_path(&cfg.value, "integrations.nadekodon.url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("nadekodon_url not configured"))?
             .to_string();
-        let key = crate::utils::config::get_path(&cfg.value, "integrations.nadekodon.api_key")
+        let key = nadeko_core::config::get_path(&cfg.value, "integrations.nadekodon.api_key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("nadekodon_api_key not configured"))?
             .to_string();

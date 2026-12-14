@@ -2,10 +2,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nadeko_core::config::{get_path, set_path};
+use nadeko_core::master_key::{KeySource, MasterKeyError};
 use tawai_core::app_context::AppContext;
 use tawai_core::signals::library::ScanProgress;
-use tawai_core::utils::config::{self, get_path, set_path};
-use tawai_core::utils::master_key::{self, KeySource, MasterKeyError};
+use tawai_core::utils::config;
+use tawai_core::utils::master_key;
 use tawai_core::utils::{logger, metrics, paths};
 
 use tawai_server::utils::{observability, server};
@@ -74,7 +76,7 @@ async fn run(
         )),
     }
 
-    let client = tawai_core::utils::url::build_browser_client().await;
+    let client = nadeko_core::url::build_browser_client().await;
 
     let context = AppContext::new(client);
 

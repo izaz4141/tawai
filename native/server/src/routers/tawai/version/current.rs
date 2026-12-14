@@ -18,7 +18,7 @@ pub async fn handle_version_current(
 ) -> impl IntoResponse {
     let app = &params.app;
 
-    match tawai_core::utils::version::get_local_version(app).await {
+    match nadeko_core::version::get_local_version(app).await {
         Ok(version) => Json(GetCurrentVersionResponse {
             id: String::new(),
             version: Some(version),

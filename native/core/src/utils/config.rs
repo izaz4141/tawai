@@ -3,9 +3,8 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use nadeko_core::config::{AppConfig, ConfigEnv, ConfigSchema, merge_into_with};
 use serde_json::Value;
-
-pub use nadeko_core::config::*;
 
 /// The settings schema, embedded at compile time.
 const SETTINGS_SCHEMA_TOML: &str = include_str!("../../../../assets/docs/settings_schema.toml");
@@ -133,6 +132,7 @@ pub fn dash_cache_dir_for_track(cfg: &AppConfig, track_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nadeko_core::config::{defaults, get_path, set_path};
     use serde_json::json;
 
     fn default_document() -> Value {

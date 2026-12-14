@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 use crate::db::account;
 use crate::signals::account::UserListItem;
-use crate::utils::master_key::KeyBytes;
-use crate::utils::{helper, security};
+use nadeko_core::master_key::KeyBytes;
+use nadeko_core::{helper, security};
 
 pub async fn ensure_default_user(pool: &PgPool, master_key: &KeyBytes) -> Result<()> {
     let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE role = 'admin'")

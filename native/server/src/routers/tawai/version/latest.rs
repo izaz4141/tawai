@@ -31,7 +31,7 @@ pub async fn handle_version_latest(
     let check_nightly = params.nightly;
     let use_atom = params.atomic;
 
-    match tawai_core::utils::version::get_latest_version(
+    match nadeko_core::version::get_latest_version(
         state.context.client(),
         &repo_owner,
         &repo_name,

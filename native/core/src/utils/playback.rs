@@ -6,9 +6,9 @@ use crate::dclient::nadekodon;
 use crate::libsources::{SourceUrlResolver, get_parser};
 use crate::signals::library::TrackInfo;
 use crate::tools::duplicates;
-use crate::utils::config::AppConfig;
 use crate::utils::logger;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::config::AppConfig;
+use nadeko_core::master_key::KeyBytes;
 
 pub struct PlayTrackResult {
     pub resolved_track_id: Option<String>,

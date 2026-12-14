@@ -1,8 +1,8 @@
 use crate::db::database::DatabasePool;
 use crate::db::library;
-use crate::utils::config::AppConfig;
 use crate::utils::config::dash_cache_dir;
 use crate::utils::logger;
+use nadeko_core::config::AppConfig;
 use std::path::Path;
 
 /// Remove stale per-track DASH cache directories under the cache root.

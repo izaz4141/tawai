@@ -6,3 +6,74 @@
 [workspace]
 resolver = "3"
 members = ["native/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Internal crates
+tawai-core = { path = "native/core" }
+tawai-server = { path = "native/server" }
+
+# Git dependencies
+nadeko-core = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.3" }
+nadeko-server = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.3" }
+
+# External crates
+aes = "0.8.4"
+aes-gcm-siv = "0.11.1"
+anyhow = "1.0.99"
+argon2 = { version = "0.5.3", features = ["alloc", "password-hash", "rand"] }
+axum = { version = "0.8.8", features = ["multipart"] }
+axum-extra = { version = "0.12.5", features = ["cookie", "typed-header"] }
+axum-tracing-opentelemetry = "0.42.1"
+chromaprint-next = "0.1.0"
+config = { version = "0.15.27", default-features = false }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format", "codec"] }
+form_urlencoded = "1.2.2"
+forwarded-header-value = "0.1.1"
+fpe = "0.6.1"
+futures = "0.3.31"
+governor = "0.10.4"
+headers = "0.4.1"
+hex = "0.4.3"
+image = "0.25.10"
+init-tracing-opentelemetry = { version = "0.44.0", default-features = false, features = ["tracing_subscriber_ext", "tls-ring"] }
+ipnet = "2.12.2"
+jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
+lindera = { version = "4.0.1", features = ["embed-ipadic"] }
+lofty = "0.25.4"
+mime = "0.3.17"
+openssl = { version = "0.10.74", features = ["vendored"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "grpc-tonic", "reqwest-blocking-client"] }
+percent-encoding = "2.3.2"
+regex = "1.13.1"
+reqwest = { version = "0.12.23", features = ["json", "stream", "gzip", "brotli", "deflate", "http2", "rustls-tls", "multipart", "blocking", "cookies"] }
+rinf = "8.7.2"
+secrets = { version = "1.3.0", features = ["use-libsodium-sys"] }
+semver = "1.0.27"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.11.0"
+sqlx = { version = "0.8.6", features = ["sqlite", "runtime-tokio", "postgres", "migrate"] }
+subtle = "2.6.1"
+symphonia = { version = "0.6.0", features = ["all"] }
+tempfile = "3.27.0"
+time = { version = "0.3.47", features = ["macros", "formatting", "parsing", "local-offset"] }
+tokio = { version = "1.50.0", features = ["full"] }
+tokio-stream = { version = "0.1.18", features = ["sync"] }
+toml = { version = "1.2.1", features = ["preserve_order"] }
+tower-http = { version = "0.7.0", features = ["fs"] }
+tower_governor = { version = "0.8.0", default-features = false, features = ["axum", "tracing"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter"] }
+uroman = "0.6.6"
+utoipa = { version = "5.4.0", features = ["macros"] }
+utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }
+uuid = { version = "1.18.0", features = ["v4"] }
+walkdir = "2.5.0"
+wana_kana = "5.0.0"
+whatlang = "0.18.0"
+zeroize = "1.9.2"
