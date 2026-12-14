@@ -6,8 +6,8 @@ use crate::signals::account::{
     GetUserByIdResponse, GetUserByUsernameResponse, UpdateAccountRequest, UpdateAccountResponse,
     UserListItem,
 };
-use crate::utils::master_key::KeyBytes;
-use crate::utils::{helper, security};
+use nadeko_core::master_key::KeyBytes;
+use nadeko_core::{helper, security};
 
 #[derive(Debug)]
 pub enum AccountError {

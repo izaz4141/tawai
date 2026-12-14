@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::db::database::DatabasePool;
 use crate::signals::download::{DlListResponse, DlSearchResponse, DownloadTestConnectionRequest};
-use crate::utils::config::{AppConfig, get_path};
-use crate::utils::metrics;
+use nadeko_core::config::{AppConfig, get_path};
+use nadeko_core::metrics;
 
 fn request_backend(source_type: &str) -> &'static str {
     match source_type {

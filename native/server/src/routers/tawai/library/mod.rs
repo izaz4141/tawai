@@ -6,9 +6,9 @@ pub mod scan;
 pub mod sources;
 pub mod tracks;
 
-use crate::utils::security::check_api_key;
 use crate::utils::server::SharedState;
 use axum::{Router, middleware};
+use nadeko_server::auth::check_api_key;
 
 pub fn create_library_router(state: SharedState) -> Router<SharedState> {
     Router::new()
@@ -19,5 +19,8 @@ pub fn create_library_router(state: SharedState) -> Router<SharedState> {
         .nest("/scan", scan::create_scan_router())
         .nest("/sources", sources::create_sources_router())
         .nest("/tracks", tracks::create_tracks_router())
-        .layer(middleware::from_fn_with_state(state, check_api_key))
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            check_api_key,
+        ))
 }

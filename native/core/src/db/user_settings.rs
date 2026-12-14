@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::db::database::DatabasePool;
-use crate::utils::config::{decode_user_setting, encode_user_setting};
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::config::{decode_user_setting, encode_user_setting};
+use nadeko_core::master_key::KeyBytes;
 
 /// Stores a per-user setting, encrypting the value first when the key holds a
 /// secret.

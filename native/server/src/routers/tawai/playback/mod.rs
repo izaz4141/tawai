@@ -8,16 +8,17 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use nadeko_core::master_key::KeyBytes;
 use tawai_core::db::database::DatabasePool;
 use tawai_core::db::{account, library_source};
-use tawai_core::utils::master_key::KeyBytes;
 
-use crate::utils::security::{auth_query, auth_stream, check_api_key};
+use crate::utils::auth::auth_stream;
 use crate::utils::server::SharedState;
 use axum::{
     Router, middleware,
     routing::{get, post},
 };
+use nadeko_server::auth::{auth_query, check_api_key};
 
 /// Result of checking whether a user may read a track's source. Mirrors the
 /// access semantics used by the delete endpoint.
@@ -109,7 +110,10 @@ fn create_streaming_router(state: SharedState) -> Router<SharedState> {
     // DASH embeds the JWT into the manifest, so it must stay token-only.
     let dash_router = Router::new()
         .route("/stream/{id}/{file}", get(stream::handle_media_dash))
-        .layer(middleware::from_fn_with_state(state, auth_query));
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            auth_query,
+        ));
     stream_router.merge(dash_router)
 }
 
@@ -120,6 +124,9 @@ pub fn create_playback_router(state: SharedState) -> Router<SharedState> {
         .route("/probe", post(probe::handle_probe_stream))
         .route("/preview", post(preview::handle_preview_track))
         .route("/history", get(history::handle_get_history))
-        .layer(middleware::from_fn_with_state(state, check_api_key))
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            check_api_key,
+        ))
         .merge(streaming_router)
 }

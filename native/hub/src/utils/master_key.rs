@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use nadeko_core::master_key::{KeySource, MasterKeyError};
 use rinf::{DartSignal, RustSignal};
 use tawai_core::app_context::AppContext;
-use tawai_core::utils::master_key::{self, KeySource, MasterKeyError};
+use tawai_core::utils::master_key;
 use tawai_core::utils::paths;
 
 use crate::signals::crypt::{GenerateMasterKeyRequest, GenerateMasterKeyResponse};

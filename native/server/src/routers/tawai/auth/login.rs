@@ -1,8 +1,4 @@
-use crate::utils::security::{
-    create_jwt_response, create_session_response, refresh_token_user, revoke_refresh_token,
-    validate_jwt_request,
-};
-use crate::utils::server::{SharedState, build_session_cookies};
+use crate::utils::server::{COOKIE_NAMES, SharedState, build_session_cookies};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -10,10 +6,15 @@ use axum::{
 };
 use axum_extra::{TypedHeader, extract::CookieJar};
 use headers::{Authorization, authorization::Basic};
+use nadeko_core::redacted::Redacted;
+use nadeko_core::security;
+use nadeko_server::auth::{
+    create_jwt_response, create_session_response, refresh_token_user, revoke_refresh_token,
+    validate_jwt_request,
+};
 use serde::{Deserialize, Serialize};
 use tawai_core::signals::User;
-use tawai_core::utils::redacted::Redacted;
-use tawai_core::utils::{logger, security};
+use tawai_core::utils::logger;
 use utoipa::ToSchema;
 
 #[derive(Deserialize)]
@@ -61,7 +62,7 @@ pub async fn handle_login(
     let supplied_password = auth.password();
 
     // 1. Try existing JWT
-    if let Ok(claims) = validate_jwt_request(&state, &jar, &headers).await {
+    if let Ok(claims) = validate_jwt_request(&state.auth, &jar, &headers) {
         let db = state.context.db().await;
         let mk = match state.master_key() {
             Ok(key) => key,
@@ -117,8 +118,8 @@ pub async fn handle_login(
     // 3. Fall back to a still-valid refresh cookie so a browser reload works
     // even after the short-lived access token has expired.
     if !authorized {
-        if let Some(token) = jar.get("tawai_refresh") {
-            match refresh_token_user(&state, token.value()).await {
+        if let Some(token) = jar.get(COOKIE_NAMES.refresh) {
+            match refresh_token_user(&state.auth, token.value()).await {
                 Ok(Some(user_id)) => {
                     let db = state.context.db().await;
                     let mk = match state.master_key() {
@@ -159,7 +160,7 @@ pub async fn handle_login(
     };
 
     if query.test {
-        let jwt_response = match create_jwt_response(&state, &user.id).await {
+        let jwt_response = match create_jwt_response(&state.auth, &user.id) {
             Ok(res) => res,
             Err(e) => {
                 logger::error(&format!(
@@ -181,7 +182,7 @@ pub async fn handle_login(
         .into_response();
     }
 
-    let session = match create_session_response(&state, &user.id).await {
+    let session = match create_session_response(&state.auth, &user.id).await {
         Ok(res) => res,
         Err(e) => {
             logger::error(&format!(
@@ -194,8 +195,8 @@ pub async fn handle_login(
 
     // Only invalidate the previous credential once its replacement exists, so
     // a failed session creation leaves the caller logged in.
-    if let Some(existing) = jar.get("tawai_refresh") {
-        if let Err(e) = revoke_refresh_token(&state, existing.value()).await {
+    if let Some(existing) = jar.get(COOKIE_NAMES.refresh) {
+        if let Err(e) = revoke_refresh_token(&state.auth, existing.value()).await {
             logger::warn(&format!(
                 "[Login] Failed revoking previous refresh token: {e}"
             ));

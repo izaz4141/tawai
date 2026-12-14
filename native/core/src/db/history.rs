@@ -1,6 +1,6 @@
 use crate::db::database::DatabasePool;
 use crate::signals::playback::PlaybackRecord;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::master_key::KeyBytes;
 
 #[tracing::instrument(
     name = "db.history.record_playback",

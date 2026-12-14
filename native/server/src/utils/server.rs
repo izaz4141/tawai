@@ -3,20 +3,20 @@ use tcore::app_context::{AppContext, OperationSignals};
 use tcore::utils;
 
 use crate::routers::create_router;
+use crate::utils::auth::TawaiAuth;
 use crate::utils::dash_locks::DashGenerationLocks;
 use crate::utils::ratelimit::RateLimiters;
-use crate::utils::security::{JwtResponse, SessionResponse};
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
+use nadeko_core::master_key::KeyBytes;
+use nadeko_server::auth::{AuthState, JwtResponse, SessionResponse};
 use nadeko_server::cookies::{CookieNames, SessionTokens};
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
-use tcore::utils::master_key::KeyBytes;
 
 /// The cookie names and flags Tawai's auth routes use.
 pub const COOKIE_NAMES: CookieNames = CookieNames {
@@ -26,9 +26,10 @@ pub const COOKIE_NAMES: CookieNames = CookieNames {
     secure: true,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     pub context: Arc<AppContext>,
+    pub auth: AuthState<TawaiAuth>,
     pub rate_limiters: Arc<RateLimiters>,
     pub dash_generation_locks: Arc<DashGenerationLocks>,
 }
@@ -36,8 +37,10 @@ pub type SharedState = Arc<AppState>;
 
 impl AppState {
     pub fn new(context: Arc<AppContext>) -> Arc<Self> {
+        let auth = AuthState::new(Arc::new(TawaiAuth::new(context.clone())), COOKIE_NAMES);
         Arc::new(Self {
             context,
+            auth,
             dash_generation_locks: Arc::new(DashGenerationLocks::new()),
             rate_limiters: Arc::new(RateLimiters::new()),
         })
@@ -51,10 +54,6 @@ impl AppState {
             StatusCode::INTERNAL_SERVER_ERROR
         })
     }
-}
-
-pub fn secure_compare(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 pub fn build_jwt_cookie(jar: CookieJar, jwt: &JwtResponse) -> CookieJar {
@@ -140,7 +139,7 @@ pub async fn run_server_loop(state: SharedState) {
     loop {
         let port = {
             let app_cfg = state.context.cfg().await;
-            tcore::utils::config::get_path(&app_cfg.value, "server.port")
+            nadeko_core::config::get_path(&app_cfg.value, "server.port")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(8181) as u16
         };

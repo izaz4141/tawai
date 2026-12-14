@@ -15,8 +15,8 @@ use tawai_core::{
     utils::logger,
 };
 
-use crate::utils::security::create_jwt_response;
 use crate::utils::server::SharedState;
+use nadeko_server::auth::create_jwt_response;
 
 use super::{TrackAccess, user_can_read_track};
 
@@ -104,7 +104,7 @@ pub async fn handle_play_track(
     {
         result.file_path
     } else if let Some(tid) = &result.resolved_track_id {
-        match create_jwt_response(&state, &user_id).await {
+        match create_jwt_response(&state.auth, &user_id) {
             Ok(jwt_resp) => {
                 if transcode {
                     format!(

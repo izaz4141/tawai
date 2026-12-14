@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::audio::probe::AudioProbe;
-use crate::utils::scrubber;
+use nadeko_core::scrubber;
 
 use super::library::TrackInfo;
 

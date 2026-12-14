@@ -6,7 +6,7 @@ use crate::db::{database::DatabasePool, history, library, library_source};
 use crate::discovery::listenbrainz;
 use crate::libsources::{RecommendationSource, get_parser};
 use crate::signals::library::LibrarySourceInfo;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::master_key::KeyBytes;
 
 pub struct SyncRecsParams<'a> {
     pub pool: &'a DatabasePool,

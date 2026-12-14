@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use crate::db::database::DatabasePool;
 use crate::signals::library::LibrarySourceInfo;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::master_key::KeyBytes;
 
 #[derive(Debug)]
 pub enum AddSourceError {

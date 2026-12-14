@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::utils::redacted::Redacted;
+use nadeko_core::redacted::Redacted;
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct RequestNewApiKey {

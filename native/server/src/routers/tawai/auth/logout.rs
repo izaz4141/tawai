@@ -5,12 +5,8 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 
-use crate::utils::security::revoke_refresh_token;
 use crate::utils::server::{COOKIE_NAMES, SharedState};
-
-fn remove_session_cookies(jar: CookieJar) -> CookieJar {
-    nadeko_server::cookies::clear_session_cookies(jar, COOKIE_NAMES)
-}
+use nadeko_server::auth::revoke_refresh_token;
 
 #[utoipa::path(
     post,
@@ -31,16 +27,20 @@ pub async fn handle_logout(
         .and_then(|value| value.to_str().ok())
         .map(String::from)
         .or_else(|| {
-            jar.get("tawai_refresh")
+            jar.get(COOKIE_NAMES.refresh)
                 .map(|cookie| cookie.value().to_string())
         });
 
     if let Some(token) = token {
-        if let Err(e) = revoke_refresh_token(&state, &token).await {
+        if let Err(e) = revoke_refresh_token(&state.auth, &token).await {
             tawai_core::utils::logger::error(&format!("Failed to revoke refresh token: {e}"));
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
 
-    (remove_session_cookies(jar), StatusCode::OK).into_response()
+    (
+        nadeko_server::cookies::clear_session_cookies(jar, COOKIE_NAMES),
+        StatusCode::OK,
+    )
+        .into_response()
 }

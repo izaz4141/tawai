@@ -10,7 +10,7 @@ use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::libsources::SourceUrlResolver;
 use crate::signals::tools::{NamingViolation, RenamePreview};
-use crate::utils::config::{AppConfig, defaults, get_path};
+use nadeko_core::config::{AppConfig, defaults, get_path};
 
 /// The default library naming pattern, used everywhere a naming schema is
 /// required but none is configured. May contain subdirectories (`/`).

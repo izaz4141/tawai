@@ -11,12 +11,12 @@ pub mod search;
 pub mod sync;
 pub mod test_connection;
 
-use crate::utils::security::check_api_key;
 use crate::utils::server::SharedState;
 use axum::{
     Router, middleware,
     routing::{get, post},
 };
+use nadeko_server::auth::check_api_key;
 
 pub fn create_download_router(state: SharedState) -> Router<SharedState> {
     Router::new()
@@ -35,5 +35,8 @@ pub fn create_download_router(state: SharedState) -> Router<SharedState> {
             post(test_connection::handle_test_connection),
         )
         .route("/get-info", post(get_info::handle_get_info))
-        .layer(middleware::from_fn_with_state(state, check_api_key))
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            check_api_key,
+        ))
 }

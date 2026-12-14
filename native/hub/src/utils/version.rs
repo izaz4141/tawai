@@ -1,8 +1,8 @@
 use rinf::{DartSignal, RustSignal};
 use std::sync::Arc;
 
+use nadeko_core::version::{compare_versions, get_latest_version, get_local_version};
 use tawai_core::app_context::AppContext;
-use tawai_core::utils::version::{compare_versions, get_latest_version, get_local_version};
 
 use crate::signals;
 
