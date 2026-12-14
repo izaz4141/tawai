@@ -1,5 +1,4 @@
-use crate::utils::security::refresh_session;
-use crate::utils::server::{SharedState, build_session_cookies};
+use crate::utils::server::{COOKIE_NAMES, SharedState, build_session_cookies};
 use axum::{
     Json,
     extract::State,
@@ -7,6 +6,7 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::CookieJar;
+use nadeko_server::auth::refresh_session;
 use tawai_core::utils::logger;
 
 #[utoipa::path(
@@ -28,7 +28,7 @@ pub async fn handle_refresh(
         .and_then(|value| value.to_str().ok())
         .map(String::from)
         .or_else(|| {
-            jar.get("tawai_refresh")
+            jar.get(COOKIE_NAMES.refresh)
                 .map(|cookie| cookie.value().to_string())
         });
 
@@ -36,7 +36,7 @@ pub async fn handle_refresh(
         return (StatusCode::UNAUTHORIZED,).into_response();
     };
 
-    match refresh_session(&state, &token).await {
+    match refresh_session(&state.auth, &token).await {
         Ok(Some(session)) => {
             let jar = build_session_cookies(jar, &session);
             (jar, Json(session)).into_response()

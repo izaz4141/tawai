@@ -1,7 +1,7 @@
 use crate::db::database::DatabasePool;
 use crate::signals::account::UserListItem;
-use crate::utils::master_key::KeyBytes;
-use crate::utils::security;
+use nadeko_core::master_key::KeyBytes;
+use nadeko_core::security;
 
 pub const DEFAULT_USERNAME: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "admin";
@@ -234,7 +234,7 @@ pub async fn get_user_id_by_api_key(
     pool: &DatabasePool,
     api_key: &str,
 ) -> anyhow::Result<Option<String>> {
-    let hash = crate::utils::helper::sha256_hex(api_key);
+    let hash = nadeko_core::helper::sha256_hex(api_key);
     match pool {
         DatabasePool::Sqlite(p) => super::account_sq::get_user_id_by_api_key_hash(p, &hash).await,
         DatabasePool::Postgres(p) => super::account_pg::get_user_id_by_api_key_hash(p, &hash).await,

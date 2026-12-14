@@ -5,12 +5,12 @@ pub mod naming;
 pub mod rename;
 pub mod stats;
 
-use crate::utils::security::check_api_key;
 use crate::utils::server::SharedState;
 use axum::{
     Router, middleware,
     routing::{get, post},
 };
+use nadeko_server::auth::check_api_key;
 
 pub fn create_tools_router(state: SharedState) -> Router<SharedState> {
     Router::new()
@@ -32,5 +32,8 @@ pub fn create_tools_router(state: SharedState) -> Router<SharedState> {
         .route("/rename-apply", post(rename::handle_batch_rename_apply))
         .route("/romajize-lyrics", post(lyrics::handle_romajize_lyrics))
         .route("/write-lyrics", post(lyrics::handle_write_track_lyrics))
-        .layer(middleware::from_fn_with_state(state, check_api_key))
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            check_api_key,
+        ))
 }

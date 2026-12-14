@@ -19,8 +19,8 @@ pub mod tools;
 pub mod user_settings;
 pub mod version;
 
+use nadeko_core::master_key::KeyBytes;
 use tawai_core::app_context::AppContext;
-use tawai_core::utils::master_key::KeyBytes;
 
 /// Returns a zeroized-on-drop copy of the master key, logging when it is
 /// unavailable so every signal handler can answer or skip consistently.

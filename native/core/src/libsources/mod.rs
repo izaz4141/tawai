@@ -16,9 +16,9 @@ use crate::app_context::AppContext;
 use crate::audio::scan::LogSender;
 use crate::audio::tags::AudioTag;
 use crate::db::database::DatabasePool;
-use crate::utils::config::AppConfig;
-use crate::utils::master_key::KeyBytes;
-use crate::utils::metrics;
+use nadeko_core::config::AppConfig;
+use nadeko_core::master_key::KeyBytes;
+use nadeko_core::metrics;
 
 #[derive(Debug, Clone)]
 pub struct ParsedTrack {

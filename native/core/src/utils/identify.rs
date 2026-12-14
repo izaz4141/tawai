@@ -11,7 +11,7 @@ use crate::db::{library, library_source};
 use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, TrackInfo};
 use crate::tools::rename::{destination_for, format_naming_pattern, move_file_into_source};
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::master_key::KeyBytes;
 
 /// Parameters for applying a MusicBrainz identification result to a track or
 /// a standalone (download-folder) audio file.

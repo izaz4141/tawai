@@ -19,9 +19,9 @@ use crate::signals::library::TrackInfo;
 use crate::signals::metadata::RecordingInfo;
 use crate::tools::duplicates;
 use crate::tools::rename::dest_from_root;
-use crate::utils::config::AppConfig;
 use crate::utils::logger;
-use crate::utils::master_key::KeyBytes;
+use nadeko_core::config::AppConfig;
+use nadeko_core::master_key::KeyBytes;
 
 const MAX_TRACKS: usize = 25;
 

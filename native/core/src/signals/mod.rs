@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::utils::redacted::Redacted;
+use nadeko_core::redacted::Redacted;
 
 pub mod account;
 pub mod crypt;

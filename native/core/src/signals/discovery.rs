@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::signals::metadata::RecordingInfo;
-use crate::utils::redacted::Redacted;
+use nadeko_core::redacted::Redacted;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DiscoveryRecording {

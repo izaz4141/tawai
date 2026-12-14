@@ -21,7 +21,7 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use utoipa::ToSchema;
 
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use crate::utils::url::redact_urls;
+use nadeko_core::url::redact_urls;
 
 /// Metadata read from an actual audio file or stream.
 ///

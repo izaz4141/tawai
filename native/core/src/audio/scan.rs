@@ -14,8 +14,8 @@ use crate::db::library::{AlbumWriteMeta, TrackTagMeta};
 use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, ScanProgress, ScanResult};
 use crate::utils::logger;
-use crate::utils::master_key::KeyBytes;
-use crate::utils::metrics;
+use nadeko_core::master_key::KeyBytes;
+use nadeko_core::metrics;
 
 fn send_progress(tx: &Option<tokio::sync::watch::Sender<ScanProgress>>, p: ScanProgress) {
     if let Some(tx) = tx {

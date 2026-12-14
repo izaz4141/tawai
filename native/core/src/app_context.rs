@@ -14,14 +14,14 @@ use crate::audio;
 use crate::db::{account, database::DatabaseManager, library_source, user_settings};
 use crate::discovery::sync::{SyncRecsParams, sync_recs};
 use crate::signals::library::ScanProgress;
-use crate::utils::config::{
+use crate::utils::config::merge_config;
+use crate::utils::{cache, logger};
+use nadeko_core::config::{
     AppConfig, config_file_mtime, config_to_toml, defaults, environment_server_port, get_path,
     get_path_mut, is_local_host, is_unusable_config, load_config, load_default_config,
-    merge_config, path_is_secret, readonly_default_config, remove_path, schema, set_path,
-    strip_paths,
+    path_is_secret, readonly_default_config, remove_path, schema, set_path, strip_paths,
 };
-use crate::utils::master_key::{KeyBytes, MasterKey, MasterKeyError, MasterKeySlot};
-use crate::utils::{cache, logger};
+use nadeko_core::master_key::{KeyBytes, MasterKey, MasterKeyError, MasterKeySlot};
 
 #[derive(Debug)]
 pub struct OperationSignals {
@@ -104,7 +104,7 @@ impl AppContext {
         self.version
             .get_or_init(|| async {
                 if let Ok(content) = std::fs::read_to_string("./assets/docs/pubspec.yaml") {
-                    let (version, build) = crate::utils::version::parse_pubspec_version(&content);
+                    let (version, build) = nadeko_core::version::parse_pubspec_version(&content);
                     if let Some(version) = version {
                         return match build {
                             Some(build) => format!("{}+{}", version, build),
@@ -150,6 +150,11 @@ impl AppContext {
                 panic!("DatabaseManager not initialized; called from:\n{bt}")
             })
             .clone()
+    }
+
+    /// Database handle when [`Self::init_database`] has completed.
+    pub async fn try_db(&self) -> Option<Arc<DatabaseManager>> {
+        self.db.get().cloned()
     }
 
     pub async fn cfg(&self) -> Arc<AppConfig> {

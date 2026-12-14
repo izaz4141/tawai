@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use nadeko_core::master_key::{MasterKeyConfig, MasterKeyStore};
-
-pub use nadeko_core::master_key::{
-    KeyBytes, KeySource, MASTER_KEY_LEN, MasterKey, MasterKeyError, MasterKeySlot,
+use nadeko_core::master_key::{
+    KeyBytes, KeySource, MASTER_KEY_LEN, MasterKey, MasterKeyConfig, MasterKeyError, MasterKeySlot,
+    MasterKeyStore,
 };
 
 const CONFIG: MasterKeyConfig = MasterKeyConfig {

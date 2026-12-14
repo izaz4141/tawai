@@ -14,7 +14,7 @@ use tawai_core::signals::version::{CompareVersionsRequest, CompareVersionsRespon
 pub async fn handle_compare_versions(
     Json(payload): Json<CompareVersionsRequest>,
 ) -> impl IntoResponse {
-    let latest = tawai_core::utils::version::compare_versions(&payload.versions);
+    let latest = nadeko_core::version::compare_versions(&payload.versions);
     Json(CompareVersionsResponse {
         id: payload.id,
         latest,
