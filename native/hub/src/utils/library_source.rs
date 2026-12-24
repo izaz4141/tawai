@@ -156,7 +156,7 @@ pub async fn handle_update_library_source(context: Arc<AppContext>) {
 
         let access_rule = match msg.access_rule {
             Some(raw) => match normalize_access_rule(&raw) {
-                Ok(rule) => rule,
+                Ok(rule) => Some(rule),
                 Err(e) => {
                     logger::error(&format!("invalid library source access rule: {e}"));
                     UpdateLibrarySourceResponse {
@@ -167,21 +167,23 @@ pub async fn handle_update_library_source(context: Arc<AppContext>) {
                     continue;
                 }
             },
-            None => source.access_rule.clone(),
+            None => None,
         };
         let patch: SourceRulesPatch = msg.rules.into();
-        let rules = patch.apply(&source.rules);
-        let name = msg.name.unwrap_or(source.name);
         let success = match core_libsrc::update_source(
             db.pool(),
             &msg.source_id,
-            &name,
-            &access_rule,
-            &rules,
+            &source.owner_id,
+            &source.created_at,
+            msg.name.as_deref(),
+            access_rule.as_deref(),
+            &patch,
         )
         .await
         {
-            Ok(updated) => updated,
+            Ok(core_libsrc::UpdateSourceOutcome::Updated) => true,
+            Ok(core_libsrc::UpdateSourceOutcome::NotFound)
+            | Ok(core_libsrc::UpdateSourceOutcome::Conflict) => false,
             Err(e) => {
                 logger::error(&format!("update library source failed: {}", e));
                 false

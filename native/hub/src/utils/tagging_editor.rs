@@ -252,32 +252,55 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
     let receiver = WriteFileTagsRequest::get_dart_signal_receiver();
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
-        let path = std::path::PathBuf::from(&msg.path);
+        let requested_path = std::path::PathBuf::from(&msg.path);
 
-        if let Some(mk) = master_key_or_log(&context) {
-            let db = context.db().await;
-            if let Ok(Some(track)) = library::lookup_track_by_file_path(db.pool(), &msg.path).await
-            {
-                if let Ok(Some(source)) =
-                    tawai_core::db::library_source::get_source_info_by_track_id(
-                        db.pool(),
-                        &track.id,
-                        &mk,
-                    )
-                    .await
-                {
-                    if source.rules.read_only {
-                        WriteFileTagsResponse {
-                            id: msg.id,
-                            success: false,
-                            error: Some(format!("Library source '{}' is read-only", source.name)),
-                        }
-                        .send_signal_to_dart();
-                        continue;
-                    }
+        let mk = match master_key_or_log(&context) {
+            Some(key) => key,
+            None => {
+                WriteFileTagsResponse {
+                    id: msg.id,
+                    success: false,
+                    error: Some("Master key unavailable".to_string()),
                 }
+                .send_signal_to_dart();
+                continue;
+            }
+        };
+        let db = context.db().await;
+        let target = match tawai_core::db::library_source::resolve_tag_write_target(
+            db.pool(),
+            &requested_path,
+            &mk,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(e) => {
+                logger::error(&format!(
+                    "failed to resolve tag write target for {}: {e}",
+                    msg.path
+                ));
+                WriteFileTagsResponse {
+                    id: msg.id,
+                    success: false,
+                    error: Some(e.to_string()),
+                }
+                .send_signal_to_dart();
+                continue;
+            }
+        };
+        if let Some(source) = target.source.as_ref() {
+            if source.rules.read_only {
+                WriteFileTagsResponse {
+                    id: msg.id,
+                    success: false,
+                    error: Some(format!("Library source '{}' is read-only", source.name)),
+                }
+                .send_signal_to_dart();
+                continue;
             }
         }
+        let path = target.canonical_path.clone();
 
         let tag = audio::tags::AudioTag {
             title: msg.title,
@@ -325,32 +348,38 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
                 // so the library does not wait for a rescan.
                 if msg.sync_database {
                     let db = context.db().await;
-                    match library::sync_track_tags_by_file_path(
-                        db.pool(),
-                        &msg.path,
-                        &tag,
-                        msg.clear_cover,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            if let Ok(hash) = tawai_core::libsources::local::hash_file(&path) {
-                                if let Err(e) =
-                                    library::update_file_hash_by_path(db.pool(), &msg.path, &hash)
-                                        .await
-                                {
-                                    logger::warn(&format!(
-                                        "failed to update stored file_hash after tag write for {}: {e}",
-                                        msg.path
-                                    ));
-                                }
+                    let sync_path = target.catalog_file_path.as_deref().unwrap_or(&msg.path);
+                    let sync_ok = if let Some(track_id) = target.track_id.as_deref() {
+                        match library::update_track_tags_from_audio_tag(
+                            db.pool(),
+                            track_id,
+                            &tag,
+                            msg.clear_cover,
+                        )
+                        .await
+                        {
+                            Ok(()) => true,
+                            Err(e) => {
+                                logger::warn(&format!(
+                                    "failed to sync library row after tag write for {}: {e}",
+                                    sync_path
+                                ));
+                                false
                             }
                         }
-                        Err(e) => {
-                            logger::warn(&format!(
-                                "failed to sync library row after tag write for {}: {e}",
-                                msg.path
-                            ));
+                    } else {
+                        true
+                    };
+                    if sync_ok {
+                        if let Ok(hash) = tawai_core::libsources::local::hash_file(&path) {
+                            if let Err(e) =
+                                library::update_file_hash_by_path(db.pool(), sync_path, &hash).await
+                            {
+                                logger::warn(&format!(
+                                    "failed to update stored file_hash after tag write for {}: {e}",
+                                    sync_path
+                                ));
+                            }
                         }
                     }
                 }

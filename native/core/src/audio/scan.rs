@@ -627,7 +627,14 @@ pub async fn run_scan(
             };
 
             let mut track = match parser
-                .scan_file(&url, &source.urls, file_path, entry.id.as_deref(), &log_tx)
+                .scan_file(
+                    &url,
+                    &source.urls,
+                    file_path,
+                    entry.id.as_deref(),
+                    source.rules.read_only,
+                    &log_tx,
+                )
                 .await
             {
                 Ok(t) => t,

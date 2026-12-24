@@ -47,11 +47,25 @@ pub async fn handle_update_now_playing(
 
     match library::lookup_track(db.pool(), &payload.track_id).await {
         Ok(Some(track)) => {
-            let rules = library_source::get_rules_by_track_id(db.pool(), &payload.track_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let rules =
+                match library_source::get_rules_by_track_id(db.pool(), &payload.track_id).await {
+                    Ok(Some(rules)) => rules,
+                    Ok(None) => tawai_core::libsources::rule::SourceRules::default(),
+                    Err(e) => {
+                        tawai_core::utils::logger::error(&format!(
+                            "load now-playing rules failed: {}",
+                            e
+                        ));
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(UpdateNowPlayingResponse {
+                                id: payload.id,
+                                success: false,
+                            }),
+                        )
+                            .into_response();
+                    }
+                };
             if rules.now_playing {
                 let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
                 if let Some(lb_token) = token {

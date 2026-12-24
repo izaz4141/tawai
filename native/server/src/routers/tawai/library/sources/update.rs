@@ -59,7 +59,7 @@ pub async fn handle_update_source(
     } = payload;
     let access_rule = match access_rule {
         Some(raw) => match normalize_access_rule(&raw) {
-            Ok(rule) => rule,
+            Ok(rule) => Some(rule),
             Err(e) => {
                 tawai_core::utils::logger::warn(&format!(
                     "invalid library source access rule: {e}"
@@ -67,13 +67,28 @@ pub async fn handle_update_source(
                 return axum::http::StatusCode::BAD_REQUEST.into_response();
             }
         },
-        None => source.access_rule,
+        None => None,
     };
-    let rules = rules.apply(&source.rules);
-    let name = name.unwrap_or(source.name);
-    match library_source::update_source(db.pool(), &source_id, &name, &access_rule, &rules).await {
-        Ok(true) => Json(serde_json::json!({ "success": true })).into_response(),
-        Ok(false) => axum::http::StatusCode::NOT_FOUND.into_response(),
+    match library_source::update_source(
+        db.pool(),
+        &source_id,
+        &source.owner_id,
+        &source.created_at,
+        name.as_deref(),
+        access_rule.as_deref(),
+        &rules,
+    )
+    .await
+    {
+        Ok(library_source::UpdateSourceOutcome::Updated) => {
+            Json(serde_json::json!({ "success": true })).into_response()
+        }
+        Ok(library_source::UpdateSourceOutcome::NotFound) => {
+            axum::http::StatusCode::NOT_FOUND.into_response()
+        }
+        Ok(library_source::UpdateSourceOutcome::Conflict) => {
+            axum::http::StatusCode::CONFLICT.into_response()
+        }
         Err(e) => {
             tawai_core::utils::logger::error(&format!("update source failed: {}", e));
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()

@@ -41,7 +41,7 @@ class LibrarySourceFormResult {
   final List<String> urls;
   final String name;
   final String sourceType;
-  final String accessRule;
+  final String? accessRule;
   final SourceRulesPatchInfo rules;
 
   const LibrarySourceFormResult({
@@ -83,7 +83,8 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
   late final ValueNotifier<bool> _autoScan;
 
   _AccessMode _accessMode = _AccessMode.all;
-  String? _selectedUserId;
+  final Set<String> _selectedUserIds = {};
+  bool _accessTouched = false;
   List<UserListItem> _users = [];
   bool _usersLoading = false;
   bool _usersLoaded = false;
@@ -127,7 +128,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
       }
       final parsed = _parseAccessRule(source.accessRule);
       _accessMode = parsed.mode;
-      _selectedUserId = parsed.userId;
+      _selectedUserIds.addAll(parsed.userIds);
     }
 
     _urlCtrl = TextEditingController();
@@ -180,27 +181,35 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
 
   void _onFieldChanged() => setState(() {});
 
-  ({_AccessMode mode, String? userId}) _parseAccessRule(String raw) {
+  ({_AccessMode mode, List<String> userIds}) _parseAccessRule(String raw) {
     final value = raw.trim();
     if (value.isEmpty || value == 'all') {
-      return (mode: _AccessMode.all, userId: null);
+      return (mode: _AccessMode.all, userIds: const []);
     }
     if (value == 'role:admin' || value == 'owner') {
-      return (mode: _AccessMode.admin, userId: null);
+      return (mode: _AccessMode.admin, userIds: const []);
     }
     try {
       final decoded = jsonDecode(value);
       if (decoded is List) {
+        final ids = <String>[];
+        final seen = <String>{};
         for (final entry in decoded) {
-          if (entry is String && entry.trim().isNotEmpty) {
-            return (mode: _AccessMode.user, userId: entry.trim());
+          if (entry is String) {
+            final id = entry.trim();
+            if (id.isNotEmpty && seen.add(id)) {
+              ids.add(id);
+            }
           }
+        }
+        if (ids.isNotEmpty) {
+          return (mode: _AccessMode.user, userIds: ids);
         }
       }
     } catch (_) {
       // Unsupported rules fall back to the default mode.
     }
-    return (mode: _AccessMode.all, userId: null);
+    return (mode: _AccessMode.all, userIds: const []);
   }
 
   String _encodeAccessRule() {
@@ -210,7 +219,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
       case _AccessMode.admin:
         return 'role:admin';
       case _AccessMode.user:
-        return jsonEncode([_selectedUserId]);
+        return jsonEncode(_selectedUserIds.toList());
     }
   }
 
@@ -406,10 +415,10 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
 
   void _submit() {
     if (_isEditing) {
-      if (_accessMode == _AccessMode.user && _selectedUserId == null) {
+      if (_accessMode == _AccessMode.user && _selectedUserIds.isEmpty) {
         AppSnackBar.show(
           context,
-          'Select a user for this access rule',
+          'Select at least one user for this access rule',
           type: SnackType.error,
         );
         return;
@@ -419,7 +428,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
         urls: source.urls,
         name: _nameCtrl.text,
         sourceType: source.sourceType,
-        accessRule: _encodeAccessRule(),
+        accessRule: _accessTouched ? _encodeAccessRule() : null,
         rules: _rulesPatch(),
       );
       if (mounted) Navigator.of(context).pop([result]);
@@ -427,10 +436,10 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
     }
 
     if (_sourceType == 'local' && _localPath.isEmpty) return;
-    if (_accessMode == _AccessMode.user && _selectedUserId == null) {
+    if (_accessMode == _AccessMode.user && _selectedUserIds.isEmpty) {
       AppSnackBar.show(
         context,
-        'Select a user for this access rule',
+        'Select at least one user for this access rule',
         type: SnackType.error,
       );
       return;
@@ -574,34 +583,22 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
     return 1;
   }
 
-  List<DropdownMenuItem<String>> _userItems() {
-    final items = <DropdownMenuItem<String>>[];
+  List<({String id, String label})> _userOptions() {
+    final options = <({String id, String label})>[];
     final seen = <String>{};
     for (final user in _users) {
       if (user.id.isEmpty || !seen.add(user.id)) continue;
       final label = user.displayName.isNotEmpty
           ? '${user.displayName} (@${user.username})'
           : user.username;
-      items.add(
-        DropdownMenuItem(
-          value: user.id,
-          child: Text(
-            label.isNotEmpty ? label : user.id,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      );
+      options.add((id: user.id, label: label.isNotEmpty ? label : user.id));
     }
-    final selected = _selectedUserId;
-    if (selected != null && selected.isNotEmpty && seen.add(selected)) {
-      items.add(
-        DropdownMenuItem(
-          value: selected,
-          child: Text(selected, overflow: TextOverflow.ellipsis),
-        ),
-      );
+    for (final selected in _selectedUserIds) {
+      if (selected.isNotEmpty && seen.add(selected)) {
+        options.add((id: selected, label: selected));
+      }
     }
-    return items;
+    return options;
   }
 
   List<Widget> _buildRuleSwitches() {
@@ -652,8 +649,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
     final colorScheme = Theme.of(context).colorScheme;
 
     final accessValid =
-        _accessMode != _AccessMode.user ||
-        (_selectedUserId != null && _selectedUserId!.isNotEmpty);
+        _accessMode != _AccessMode.user || _selectedUserIds.isNotEmpty;
     final canSubmit =
         accessValid &&
         (_isEditing
@@ -954,13 +950,16 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
                 ),
                 ButtonSegment(
                   value: _AccessMode.user,
-                  label: Text('Specific user'),
+                  label: Text('Specific users'),
                 ),
               ],
               selected: {_accessMode},
               onSelectionChanged: (v) {
                 final mode = v.first;
-                setState(() => _accessMode = mode);
+                setState(() {
+                  _accessMode = mode;
+                  _accessTouched = true;
+                });
                 if (mode == _AccessMode.user) {
                   unawaited(_loadUsers());
                 }
@@ -985,23 +984,28 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
                   ],
                 )
               else
-                DropdownButtonFormField<String>(
-                  key: ValueKey(
-                    'access-user-${_selectedUserId ?? ''}-${_users.length}',
-                  ),
-                  initialValue: _selectedUserId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'User',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  items: _userItems(),
-                  onChanged: (value) {
-                    setState(() => _selectedUserId = value);
-                  },
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    for (final option in _userOptions())
+                      FilterChip(
+                        label: Text(option.label),
+                        selected: _selectedUserIds.contains(option.id),
+                        onSelected: (selected) {
+                          setState(() {
+                            _accessTouched = true;
+                            if (selected) {
+                              _selectedUserIds.add(option.id);
+                            } else {
+                              _selectedUserIds.remove(option.id);
+                            }
+                          });
+                        },
+                      ),
+                  ],
                 ),
-              if (_usersLoaded && _users.isEmpty && _selectedUserId == null)
+              if (_usersLoaded && _users.isEmpty && _selectedUserIds.isEmpty)
                 Padding(
                   padding: EdgeInsets.only(
                     top: AppTheme.spaceXS * AppTheme.spaceScale(context),

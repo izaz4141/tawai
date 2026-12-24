@@ -2,8 +2,8 @@ pub mod add;
 pub mod editable;
 pub mod list;
 pub mod remove;
-pub mod update;
 pub mod test;
+pub mod update;
 
 use crate::utils::server::SharedState;
 use axum::{

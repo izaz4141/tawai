@@ -282,13 +282,19 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
-        let rules = library_source::get_rules_by_track_id(db.pool(), &msg.track_id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                tawai_core::libsources::rule::SourceRules::defaults_for(&msg.source)
-            });
+        let rules = match library_source::get_rules_by_track_id(db.pool(), &msg.track_id).await {
+            Ok(Some(rules)) => rules,
+            Ok(None) => tawai_core::libsources::rule::SourceRules::defaults_for(&msg.source),
+            Err(e) => {
+                logger::error(&format!("load playback rules failed: {}", e));
+                ReportPlaybackResponse {
+                    id: msg.id,
+                    success: false,
+                }
+                .send_signal_to_dart();
+                continue;
+            }
+        };
 
         let history_id = if rules.record_history {
             match history::record_playback(db.pool(), &msg.user_id, &msg.track_id, &msg.source)
@@ -358,11 +364,20 @@ pub async fn handle_update_now_playing(context: Arc<AppContext>) {
 
         match library::lookup_track(db.pool(), &msg.track_id).await {
             Ok(Some(track)) => {
-                let rules = library_source::get_rules_by_track_id(db.pool(), &msg.track_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                let rules =
+                    match library_source::get_rules_by_track_id(db.pool(), &msg.track_id).await {
+                        Ok(Some(rules)) => rules,
+                        Ok(None) => tawai_core::libsources::rule::SourceRules::default(),
+                        Err(e) => {
+                            logger::error(&format!("load now-playing rules failed: {}", e));
+                            UpdateNowPlayingResponse {
+                                id: msg.id,
+                                success: false,
+                            }
+                            .send_signal_to_dart();
+                            continue;
+                        }
+                    };
                 if rules.now_playing
                     && let Some(mk) = master_key_or_log(&context)
                 {

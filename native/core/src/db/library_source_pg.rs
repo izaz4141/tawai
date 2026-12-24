@@ -2,7 +2,8 @@ use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::libsources::rule::SourceRules;
+use crate::db::library_source::UpdateSourceOutcome;
+use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
 
@@ -399,22 +400,52 @@ pub async fn get_rules_by_track_id(pool: &PgPool, track_id: &str) -> Result<Opti
 pub async fn update_source(
     pool: &PgPool,
     source_id: &str,
-    name: &str,
-    access_rule: &str,
-    rules: &SourceRules,
-) -> Result<bool> {
-    let rules_json = rules.to_json();
+    expected_owner_id: &str,
+    expected_created_at: &str,
+    name: Option<&str>,
+    access_rule: Option<&str>,
+    rules: &SourceRulesPatch,
+) -> Result<UpdateSourceOutcome> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        &format!(
+            "SELECT source_type, name, owner_id, access_rule, {}, rules FROM library_sources WHERE id = $1 FOR UPDATE",
+            super::ts_utc("created_at"),
+        ),
+    )
+    .bind(source_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((source_type, current_name, owner_id, current_access_rule, created_at, rules_json)) =
+        row
+    else {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::NotFound);
+    };
+    if owner_id != expected_owner_id || created_at != expected_created_at {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::Conflict);
+    }
+    let current_rules = SourceRules::parse_for(&source_type, &rules_json);
+    let next_rules = rules.clone().apply(&current_rules);
+    let next_name = name.unwrap_or(&current_name);
+    let next_access_rule = access_rule.unwrap_or(&current_access_rule);
     let rows = sqlx::query(
         "UPDATE library_sources SET name = $1, access_rule = $2, rules = $3, updated_at = NOW() WHERE id = $4",
     )
-    .bind(name)
-    .bind(access_rule)
-    .bind(&rules_json)
+    .bind(next_name)
+    .bind(next_access_rule)
+    .bind(next_rules.to_json())
     .bind(source_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    Ok(rows > 0)
+    tx.commit().await?;
+    Ok(if rows > 0 {
+        UpdateSourceOutcome::Updated
+    } else {
+        UpdateSourceOutcome::NotFound
+    })
 }
 
 pub async fn touch_source_sync_at(pool: &PgPool, source_id: &str) -> Result<()> {

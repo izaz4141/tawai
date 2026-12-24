@@ -44,13 +44,21 @@ pub async fn handle_report_playback(
         }
     };
 
-    let rules = library_source::get_rules_by_track_id(db.pool(), &payload.track_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            tawai_core::libsources::rule::SourceRules::defaults_for(&payload.source)
-        });
+    let rules = match library_source::get_rules_by_track_id(db.pool(), &payload.track_id).await {
+        Ok(Some(rules)) => rules,
+        Ok(None) => tawai_core::libsources::rule::SourceRules::defaults_for(&payload.source),
+        Err(e) => {
+            tawai_core::utils::logger::error(&format!("load playback rules failed: {}", e));
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ReportPlaybackResponse {
+                    id: payload.id,
+                    success: false,
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let history_id = if rules.record_history {
         match history::record_playback(db.pool(), &user.id, &payload.track_id, &payload.source)

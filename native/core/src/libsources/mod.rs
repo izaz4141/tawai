@@ -266,12 +266,13 @@ impl SourceParser {
         url: &str,
         urls: &[String],
         paths: &[String],
+        read_only: bool,
     ) -> Result<Vec<ParsedTrack>> {
         let outbound = matches!(self, SourceParser::Jellyfin(_));
         let result = match self {
-            SourceParser::Local => local::scan_paths(url, paths),
+            SourceParser::Local => local::scan_paths(url, paths, read_only),
             SourceParser::Jellyfin(p) => p.scan_paths(url, paths).await,
-            SourceParser::Tawai(p) => p.scan_paths(url, urls, paths).await,
+            SourceParser::Tawai(p) => p.scan_paths(url, urls, paths, read_only).await,
             SourceParser::Recommendation(_) => Ok(vec![]),
         };
         if outbound {
@@ -316,12 +317,16 @@ impl SourceParser {
         urls: &[String],
         file_path: &str,
         track_id: Option<&str>,
+        read_only: bool,
         log_tx: &Option<LogSender>,
     ) -> Result<ParsedTrack> {
         match self {
-            SourceParser::Local => local::scan_file(Path::new(file_path)),
+            SourceParser::Local => local::scan_file(Path::new(file_path), read_only),
             SourceParser::Jellyfin(p) => p.scan_file(url, file_path, log_tx).await,
-            SourceParser::Tawai(p) => p.scan_file(url, urls, file_path, track_id, log_tx).await,
+            SourceParser::Tawai(p) => {
+                p.scan_file(url, urls, file_path, track_id, read_only, log_tx)
+                    .await
+            }
             SourceParser::Recommendation(_) => {
                 anyhow::bail!("recommendation sources are synced, not scanned")
             }

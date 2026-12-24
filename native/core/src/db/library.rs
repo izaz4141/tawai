@@ -789,19 +789,33 @@ pub async fn delete_track(
         crate::libsources::get_parser(&source.source_type, client.clone(), context)
     {
         let mut resolver = crate::libsources::SourceUrlResolver::new();
-        if let Ok(url) = resolver
+        match resolver
             .resolve(&source.urls, Some(client), Some(&track.file_path))
             .await
         {
-            parser
-                .delete(
-                    pool,
-                    &track.file_path,
-                    &url,
-                    &source.urls,
-                    source.rules.propagate_deletes,
-                )
-                .await?;
+            Ok(url) => {
+                parser
+                    .delete(
+                        pool,
+                        &track.file_path,
+                        &url,
+                        &source.urls,
+                        source.rules.propagate_deletes,
+                    )
+                    .await?;
+            }
+            Err(e) => {
+                let mirrors_remote = source.rules.propagate_deletes
+                    && matches!(source.source_type.as_str(), "tawai" | "jellyfin");
+                if mirrors_remote {
+                    return Err(anyhow::anyhow!(
+                        "failed to resolve source URL for remote delete: {e}"
+                    ));
+                }
+                parser
+                    .delete(pool, &track.file_path, "", &source.urls, false)
+                    .await?;
+            }
         }
     }
 

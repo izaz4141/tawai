@@ -81,7 +81,7 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
         result.urls,
         result.name,
         sourceType: result.sourceType,
-        accessRule: result.accessRule,
+        accessRule: result.accessRule ?? 'all',
         rules: result.rules,
       );
       if (added) anyAdded = true;

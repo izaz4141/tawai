@@ -28,9 +28,7 @@ pub async fn handle_add_source(
     let access_rule = match normalize_access_rule(&payload.access_rule) {
         Ok(rule) => rule,
         Err(e) => {
-            tawai_core::utils::logger::warn(&format!(
-                "invalid library source access rule: {e}"
-            ));
+            tawai_core::utils::logger::warn(&format!("invalid library source access rule: {e}"));
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 Json(AddLibrarySourceResponse {

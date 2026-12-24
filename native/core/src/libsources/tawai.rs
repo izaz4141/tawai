@@ -1005,10 +1005,11 @@ impl TawaiParser {
         _url: &str,
         urls: &[String],
         paths: &[String],
+        read_only: bool,
     ) -> Result<Vec<ParsedTrack>> {
         let mut tracks = Vec::new();
         for p in paths {
-            match self.scan_file(_url, urls, p, None, &None).await {
+            match self.scan_file(_url, urls, p, None, read_only, &None).await {
                 Ok(t) => tracks.push(t),
                 Err(e) => logger::warn(&format!("tawai scan_paths skip {}: {}", p, e)),
             }
@@ -1032,12 +1033,13 @@ impl TawaiParser {
         urls: &[String],
         file_path: &str,
         track_id: Option<&str>,
+        read_only: bool,
         log_tx: &Option<LogSender>,
     ) -> Result<ParsedTrack> {
         let dest = Path::new(file_path);
         let resolved = match track_id {
             Some(id) => resolve_remote_track(None, &self.client, urls, Some(id), None).await,
-            None if dest.is_file() => return local::scan_file(dest),
+            None if dest.is_file() => return local::scan_file(dest, read_only),
             None => anyhow::bail!("tawai scan_file: no track id and no backup at {file_path}"),
         };
         match resolved {
@@ -1048,7 +1050,7 @@ impl TawaiParser {
                     if !dest.is_file() {
                         download_track(&self.client, &conn, &rt, dest, log_tx).await?;
                     }
-                    return local::scan_file(dest);
+                    return local::scan_file(dest, read_only);
                 };
 
                 // This loop's budget covers hash-validation redownloads only:
@@ -1086,13 +1088,13 @@ impl TawaiParser {
                         remote_hash,
                     ),
                 );
-                local::scan_file(dest)
+                local::scan_file(dest, read_only)
             }
             // Remote unreachable: still scan an existing local backup (offline
             // mode); a missing file is a genuine error.
             Err(e) => {
                 if dest.is_file() {
-                    local::scan_file(dest)
+                    local::scan_file(dest, read_only)
                 } else {
                     Err(e)
                 }
@@ -1122,7 +1124,7 @@ impl TawaiParser {
     }
 
     /// Delete the local backup, mirroring to the remote when `mirror_remote`
-    /// is set (best-effort).
+    /// is set.
     pub async fn delete(
         &self,
         pool: &DatabasePool,
@@ -1132,32 +1134,33 @@ impl TawaiParser {
         mirror_remote: bool,
     ) -> Result<()> {
         if mirror_remote {
-            match resolve_remote_track(Some(pool), &self.client, urls, None, Some(file_path)).await
-            {
-                Ok((conn, rt)) => {
-                    let delete_url =
-                        format!("{}/api/tawai/library/tracks/{}", conn.http_base, rt.id);
-                    match self
-                        .client
-                        .delete(&delete_url)
-                        .header("X-API-Key", &conn.api_key)
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {}
-                        Ok(resp) => logger::warn(&format!(
-                            "tawai remote delete failed for {} ({}): {}",
-                            rt.id,
-                            rt.title,
-                            resp.status()
-                        )),
-                        Err(e) => logger::warn(&format!(
-                            "tawai remote delete request failed for {} ({}): {}",
-                            rt.id, rt.title, e
-                        )),
-                    }
-                }
-                Err(e) => logger::warn(&format!("tawai delete remote lookup failed: {e}")),
+            let (conn, rt) =
+                resolve_remote_track(Some(pool), &self.client, urls, None, Some(file_path)).await?;
+            let delete_url = format!("{}/api/tawai/library/tracks/{}", conn.http_base, rt.id);
+            let resp = self
+                .client
+                .delete(&delete_url)
+                .header("X-API-Key", &conn.api_key)
+                .send()
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "tawai remote delete request failed for {} ({}): {}",
+                        rt.id,
+                        rt.title,
+                        e
+                    )
+                })?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "tawai remote delete failed for {} ({}): {} {}",
+                    rt.id,
+                    rt.title,
+                    status,
+                    text
+                );
             }
         }
 

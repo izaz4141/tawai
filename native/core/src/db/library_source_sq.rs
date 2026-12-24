@@ -2,7 +2,8 @@ use anyhow::Result;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::libsources::rule::SourceRules;
+use crate::db::library_source::UpdateSourceOutcome;
+use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
 
@@ -389,24 +390,51 @@ pub async fn get_rules_by_track_id(
 pub async fn update_source(
     pool: &SqlitePool,
     source_id: &str,
-    name: &str,
-    access_rule: &str,
-    rules: &SourceRules,
-) -> Result<bool> {
+    expected_owner_id: &str,
+    expected_created_at: &str,
+    name: Option<&str>,
+    access_rule: Option<&str>,
+    rules: &SourceRulesPatch,
+) -> Result<UpdateSourceOutcome> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        "SELECT source_type, name, owner_id, access_rule, created_at, rules FROM library_sources WHERE id = ?",
+    )
+    .bind(source_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((source_type, current_name, owner_id, current_access_rule, created_at, rules_json)) =
+        row
+    else {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::NotFound);
+    };
+    if owner_id != expected_owner_id || created_at != expected_created_at {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::Conflict);
+    }
+    let current_rules = SourceRules::parse_for(&source_type, &rules_json);
+    let next_rules = rules.clone().apply(&current_rules);
+    let next_name = name.unwrap_or(&current_name);
+    let next_access_rule = access_rule.unwrap_or(&current_access_rule);
     let now = now();
-    let rules_json = rules.to_json();
     let rows = sqlx::query(
         "UPDATE library_sources SET name = ?, access_rule = ?, rules = ?, updated_at = ? WHERE id = ?",
     )
-    .bind(name)
-    .bind(access_rule)
-    .bind(&rules_json)
+    .bind(next_name)
+    .bind(next_access_rule)
+    .bind(next_rules.to_json())
     .bind(&now)
     .bind(source_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    Ok(rows > 0)
+    tx.commit().await?;
+    Ok(if rows > 0 {
+        UpdateSourceOutcome::Updated
+    } else {
+        UpdateSourceOutcome::NotFound
+    })
 }
 
 pub async fn touch_source_sync_at(pool: &SqlitePool, source_id: &str) -> Result<()> {

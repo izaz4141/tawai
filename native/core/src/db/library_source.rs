@@ -1,9 +1,120 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 
 use crate::db::database::DatabasePool;
-use crate::libsources::rule::SourceRules;
+use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
+
+pub struct ResolvedTagWriteTarget {
+    pub canonical_path: PathBuf,
+    pub track_id: Option<String>,
+    pub catalog_file_path: Option<String>,
+    pub source: Option<LibrarySourceInfo>,
+}
+
+fn local_path_from_url(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn source_local_root(source: &LibrarySourceInfo) -> Option<PathBuf> {
+    match source.source_type.as_str() {
+        "local" => source.urls.iter().find_map(|url| local_path_from_url(url)),
+        "tawai" => source
+            .urls
+            .iter()
+            .find(|url| !url.starts_with("tawai://"))
+            .and_then(|url| local_path_from_url(url)),
+        _ => None,
+    }
+}
+
+pub async fn resolve_tag_write_target(
+    pool: &DatabasePool,
+    requested_path: &Path,
+    master_key: &KeyBytes,
+) -> Result<ResolvedTagWriteTarget> {
+    let canonical_path = std::fs::canonicalize(requested_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to resolve tag write path '{}': {e}",
+            requested_path.display()
+        )
+    })?;
+    let canonical_str = canonical_path.to_string_lossy().to_string();
+    let requested_str = requested_path.to_string_lossy().to_string();
+
+    let mut matched_track: Option<(String, String)> = None;
+    for candidate in [requested_str.as_str(), canonical_str.as_str()] {
+        if let Some(track_id) = super::library::track_id_by_file_path(pool, candidate).await? {
+            matched_track = Some((track_id, candidate.to_string()));
+            break;
+        }
+    }
+    if matched_track.is_none() {
+        let rows = super::library::all_track_source_keys(pool).await?;
+        for (_source_id, track_id, file_path) in rows {
+            if file_path == requested_str || file_path == canonical_str {
+                matched_track = Some((track_id, file_path));
+                break;
+            }
+            if std::fs::canonicalize(&file_path).ok().as_deref() == Some(canonical_path.as_path()) {
+                matched_track = Some((track_id, file_path));
+                break;
+            }
+        }
+    }
+
+    if let Some((track_id, catalog_file_path)) = matched_track {
+        let source = get_source_info_by_track_id(pool, &track_id, master_key)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("library source not found for track {track_id}"))?;
+        return Ok(ResolvedTagWriteTarget {
+            canonical_path,
+            track_id: Some(track_id),
+            catalog_file_path: Some(catalog_file_path),
+            source: Some(source),
+        });
+    }
+
+    let mut matched_source: Option<LibrarySourceInfo> = None;
+    for source in list_all_sources(pool, master_key).await? {
+        let Some(root) = source_local_root(&source) else {
+            continue;
+        };
+        let Ok(root_canonical) = std::fs::canonicalize(&root) else {
+            continue;
+        };
+        if !canonical_path.starts_with(&root_canonical) {
+            continue;
+        }
+        if source.rules.read_only {
+            matched_source = Some(source);
+            break;
+        }
+        if matched_source.is_none() {
+            matched_source = Some(source);
+        }
+    }
+
+    Ok(ResolvedTagWriteTarget {
+        canonical_path,
+        track_id: None,
+        catalog_file_path: None,
+        source: matched_source,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSourceOutcome {
+    Updated,
+    NotFound,
+    Conflict,
+}
 
 #[derive(Debug)]
 pub enum AddSourceError {
@@ -379,23 +490,300 @@ pub async fn get_rules_by_track_id(
 pub async fn update_source(
     pool: &DatabasePool,
     source_id: &str,
-    name: &str,
-    access_rule: &str,
-    rules: &SourceRules,
-) -> Result<bool> {
+    expected_owner_id: &str,
+    expected_created_at: &str,
+    name: Option<&str>,
+    access_rule: Option<&str>,
+    rules: &SourceRulesPatch,
+) -> Result<UpdateSourceOutcome> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_source_sq::update_source(p, source_id, name, access_rule, rules).await
+            super::library_source_sq::update_source(
+                p,
+                source_id,
+                expected_owner_id,
+                expected_created_at,
+                name,
+                access_rule,
+                rules,
+            )
+            .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_source_pg::update_source(p, source_id, name, access_rule, rules).await
+            super::library_source_pg::update_source(
+                p,
+                source_id,
+                expected_owner_id,
+                expected_created_at,
+                name,
+                access_rule,
+                rules,
+            )
+            .await
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::can_access_source;
+    use super::*;
+    use crate::db::database::{DatabaseManager, DatabasePool};
+
+    async fn sqlite_test_pool() -> (tempfile::TempDir, DatabasePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("test.db");
+        let pool = DatabaseManager::init_db(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("init db");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-1', 'owner-1', 'x', 'x1', 'x1'), ('owner-2', 'owner-2', 'x', 'x2', 'x2')",
+            )
+            .execute(p)
+            .await
+            .expect("insert users");
+        }
+        (dir, pool)
+    }
+
+    fn test_master_key() -> KeyBytes {
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        slot.bytes().expect("key bytes")
+    }
+
+    #[tokio::test]
+    async fn update_source_requires_matching_instance_identity() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let url = "tawai://host:8080?source_id=shared&scheme=http".to_string();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &[url.clone()],
+            "Original",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        assert_eq!(id, "shared");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let patch = SourceRulesPatch::default();
+
+        let outcome = update_source(
+            &pool,
+            &id,
+            "owner-2",
+            &source.created_at,
+            Some("Hijacked"),
+            None,
+            &patch,
+        )
+        .await
+        .expect("update");
+        assert_eq!(outcome, UpdateSourceOutcome::Conflict);
+
+        let outcome = update_source(
+            &pool,
+            &id,
+            &source.owner_id,
+            "2000-01-01T00:00:00.000Z",
+            Some("Hijacked"),
+            None,
+            &patch,
+        )
+        .await
+        .expect("update");
+        assert_eq!(outcome, UpdateSourceOutcome::Conflict);
+        assert_eq!(
+            get_source_by_id(&pool, &id, &mk)
+                .await
+                .expect("lookup")
+                .expect("source")
+                .name,
+            "Original"
+        );
+
+        remove_source(&pool, &id).await.expect("remove");
+        add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Replacement",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("re-add");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "UPDATE library_sources SET created_at = '2099-01-01T00:00:00.000Z' WHERE id = 'shared'",
+            )
+            .execute(p)
+            .await
+            .expect("bump created_at");
+        }
+        let outcome = update_source(
+            &pool,
+            &id,
+            &source.owner_id,
+            &source.created_at,
+            Some("Hijacked"),
+            None,
+            &patch,
+        )
+        .await
+        .expect("update");
+        assert_eq!(outcome, UpdateSourceOutcome::Conflict);
+        assert_eq!(
+            get_source_by_id(&pool, &id, &mk)
+                .await
+                .expect("lookup")
+                .expect("source")
+                .name,
+            "Replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_source_merges_concurrent_partial_patches() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music".to_string()],
+            "Original",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let name_patch = SourceRulesPatch::default();
+        let rules_patch = SourceRulesPatch {
+            read_only: Some(true),
+            ..Default::default()
+        };
+
+        let (first, second) = tokio::join!(
+            update_source(
+                &pool,
+                &id,
+                &source.owner_id,
+                &source.created_at,
+                Some("Renamed"),
+                None,
+                &name_patch,
+            ),
+            update_source(
+                &pool,
+                &id,
+                &source.owner_id,
+                &source.created_at,
+                None,
+                Some("role:admin"),
+                &rules_patch,
+            ),
+        );
+        assert_eq!(first.expect("first update"), UpdateSourceOutcome::Updated);
+        assert_eq!(second.expect("second update"), UpdateSourceOutcome::Updated);
+
+        let updated = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.access_rule, "role:admin");
+        assert!(updated.rules.read_only);
+        assert!(updated.rules.scrobble);
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_write_target_checks_canonical_identity_and_read_only_root() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Read only",
+            "local",
+            "all",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let real = root.join("track.flac");
+        std::fs::write(&real, b"audio").expect("write track");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(real.to_string_lossy().as_ref())
+            .bind(&id)
+            .execute(p)
+            .await
+            .expect("track");
+        }
+
+        let alias_dir = tempfile::tempdir().expect("alias dir");
+        let alias = alias_dir.path().join("alias.flac");
+        std::os::unix::fs::symlink(&real, &alias).expect("symlink");
+        let target = resolve_tag_write_target(&pool, &alias, &mk)
+            .await
+            .expect("resolve alias");
+        assert_eq!(
+            target.canonical_path,
+            std::fs::canonicalize(&real).expect("canonical real")
+        );
+        assert_eq!(target.track_id.as_deref(), Some("track-1"));
+        assert_eq!(
+            target.catalog_file_path.as_deref(),
+            Some(real.to_string_lossy().as_ref())
+        );
+        assert!(target.source.expect("source").rules.read_only);
+
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+        let outside = outside_dir.path().join("standalone.flac");
+        std::fs::write(&outside, b"audio").expect("write standalone");
+        let target = resolve_tag_write_target(&pool, &outside, &mk)
+            .await
+            .expect("resolve standalone");
+        assert!(target.track_id.is_none());
+        assert!(target.source.is_none());
+    }
 
     #[test]
     fn access_rule_all_allows_everyone() {
@@ -404,9 +792,24 @@ mod tests {
 
     #[test]
     fn access_rule_admin_allows_admin_and_owner_only() {
-        assert!(can_access_source("owner-1", "admin-1", "admin", "role:admin"));
-        assert!(can_access_source("owner-1", "owner-1", "user", "role:admin"));
-        assert!(!can_access_source("owner-1", "user-1", "user", "role:admin"));
+        assert!(can_access_source(
+            "owner-1",
+            "admin-1",
+            "admin",
+            "role:admin"
+        ));
+        assert!(can_access_source(
+            "owner-1",
+            "owner-1",
+            "user",
+            "role:admin"
+        ));
+        assert!(!can_access_source(
+            "owner-1",
+            "user-1",
+            "user",
+            "role:admin"
+        ));
     }
 
     #[test]

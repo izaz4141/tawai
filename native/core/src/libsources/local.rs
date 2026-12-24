@@ -52,7 +52,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub fn scan_file(path: &Path) -> Result<ParsedTrack> {
+pub fn scan_file(path: &Path, read_only: bool) -> Result<ParsedTrack> {
     let (mut tag, duration_secs, sample_rate, bitrate) = tags::read_audio_tags(path)?;
 
     if tag.acoust_id_fingerprint.is_none() {
@@ -60,12 +60,16 @@ pub fn scan_file(path: &Path) -> Result<ParsedTrack> {
         if fingerprint_supported_format(ext) {
             if let Ok(result) = compute_fingerprint(path) {
                 tag.acoust_id_fingerprint = Some(result.fingerprint);
-                if let Err(e) = tags::write_audio_tags(path, &tag, tags::TagWritePolicy::patch()) {
-                    logger::warn(&format!(
-                        "Failed to write acoust_id_fingerprint to {}: {}",
-                        path.display(),
-                        e
-                    ));
+                if !read_only {
+                    if let Err(e) =
+                        tags::write_audio_tags(path, &tag, tags::TagWritePolicy::patch())
+                    {
+                        logger::warn(&format!(
+                            "Failed to write acoust_id_fingerprint to {}: {}",
+                            path.display(),
+                            e
+                        ));
+                    }
                 }
             }
         }
@@ -123,7 +127,7 @@ pub fn detect_difference(
 
 /// Expensive: parse tags + hashes only for the given subset of paths.
 /// `paths` must be a subset of what `enumerate_paths` would return.
-pub fn scan_paths(url: &str, paths: &[String]) -> Result<Vec<ParsedTrack>> {
+pub fn scan_paths(url: &str, paths: &[String], read_only: bool) -> Result<Vec<ParsedTrack>> {
     let wanted: HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
     let dir = Path::new(url);
     let mut tracks = Vec::new();
@@ -132,7 +136,7 @@ pub fn scan_paths(url: &str, paths: &[String]) -> Result<Vec<ParsedTrack>> {
         if !wanted.contains(path_str.as_str()) {
             continue;
         }
-        match scan_file(&file_path) {
+        match scan_file(&file_path, read_only) {
             Ok(track) => tracks.push(track),
             Err(e) => {
                 logger::warn(&format!("Failed to scan {}: {}", file_path.display(), e));
@@ -140,4 +144,46 @@ pub fn scan_paths(url: &str, paths: &[String]) -> Result<Vec<ParsedTrack>> {
         }
     }
     Ok(tracks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_bytes(seconds: u32) -> Vec<u8> {
+        let sample_rate = 44_100u32;
+        let samples = sample_rate * seconds;
+        let data_len = samples * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * i as f32 / sample_rate as f32;
+            let sample = (phase.sin() * 8000.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn read_only_scan_keeps_file_bytes_unchanged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, wav_bytes(8)).expect("write wav");
+        let before = std::fs::read(&path).expect("read before");
+        let parsed = scan_file(&path, true).expect("scan");
+        let after = std::fs::read(&path).expect("read after");
+        assert!(parsed.tag.acoust_id_fingerprint.is_some());
+        assert_eq!(before, after);
+    }
 }
