@@ -88,6 +88,9 @@ async fn main() {
     spawn(utils::library_source::handle_remove_library_source(
         context.clone(),
     ));
+    spawn(utils::library_source::handle_update_library_source(
+        context.clone(),
+    ));
     spawn(utils::library_source::handle_list_library_sources(
         context.clone(),
     ));

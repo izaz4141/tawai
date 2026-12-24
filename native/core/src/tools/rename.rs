@@ -9,6 +9,7 @@ use crate::app_context::AppContext;
 use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::libsources::SourceUrlResolver;
+use crate::libsources::rule::SourceRules;
 use crate::signals::tools::{NamingViolation, RenamePreview};
 use nadeko_core::config::{AppConfig, defaults, get_path};
 
@@ -523,7 +524,7 @@ fn can_access_rename_row(row: &RenameTrackDb, user_id: &str, role: &str) -> bool
         user_id,
         role,
         &row.source_access_rule,
-    )
+    ) && !row.source_rules.read_only
 }
 
 /// Naming-relevant track data loaded from the database. Built once per row and
@@ -540,6 +541,7 @@ pub(crate) struct RenameTrackDb {
     /// Access rule of the library source the track belongs to (`""`/`"all"`,
     /// `"owner"`, `"role:<role>"` or a JSON list of user ids).
     pub source_access_rule: String,
+    pub source_rules: SourceRules,
     pub title: String,
     pub artist: String,
     pub album_artist: String,
@@ -696,6 +698,7 @@ const SQ_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.file_path, t.
     ls.urls AS source_urls,
     COALESCE(ls.owner_id, '') AS source_owner_id,
     COALESCE(ls.access_rule, '') AS source_access_rule,
+    COALESCE(ls.rules, '{}') AS source_rules,
     COALESCE((SELECT GROUP_CONCAT(ta2.name, '||') FROM track_artists ta1 JOIN artists ta2 ON ta1.artist_id = ta2.id WHERE ta1.track_id = t.id), '') AS track_artists,
     COALESCE((SELECT GROUP_CONCAT(aa2.name, '||') FROM album_artists aa1 JOIN artists aa2 ON aa1.artist_id = aa2.id WHERE aa1.album_id = a.id), '') AS album_artists,
     COALESCE((SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id), '') AS genres,
@@ -715,6 +718,7 @@ const PG_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.file_path, t.
     ls.urls::text AS source_urls,
     COALESCE(ls.owner_id, '') AS source_owner_id,
     COALESCE(ls.access_rule, '') AS source_access_rule,
+    COALESCE(ls.rules, '{}') AS source_rules,
     COALESCE((SELECT string_agg(ta2.name, '||') FROM track_artists ta1 JOIN artists ta2 ON ta1.artist_id = ta2.id WHERE ta1.track_id = t.id), '') AS track_artists,
     COALESCE((SELECT string_agg(aa2.name, '||') FROM album_artists aa1 JOIN artists aa2 ON aa1.artist_id = aa2.id WHERE aa1.album_id = a.id), '') AS album_artists,
     COALESCE((SELECT string_agg(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id), '') AS genres,
@@ -815,6 +819,7 @@ pub(crate) fn rename_track_from_sq_row(row: &sqlx::sqlite::SqliteRow) -> RenameT
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
         source_access_rule: row.get("source_access_rule"),
+        source_rules: SourceRules::parse_for("local", &row.get::<String, _>("source_rules")),
         title: row.get("title"),
         artist: row.get("artist_name"),
         album_artist: row.get("album_artist"),
@@ -843,6 +848,7 @@ pub(crate) fn rename_track_from_pg_row(row: &sqlx::postgres::PgRow) -> RenameTra
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
         source_access_rule: row.get("source_access_rule"),
+        source_rules: SourceRules::parse_for("local", &row.get::<String, _>("source_rules")),
         title: row.get("title"),
         artist: row.get("artist_name"),
         album_artist: row.get("album_artist"),
@@ -1148,6 +1154,7 @@ mod tests {
             urls: vec!["/music".to_string()],
             source_owner_id: "owner".to_string(),
             source_access_rule: "all".to_string(),
+            source_rules: SourceRules::defaults_for("local"),
             title: "Title".to_string(),
             artist: artist.to_string(),
             album_artist: album_artist.to_string(),

@@ -13,9 +13,9 @@ import 'package:nadeko_ui/nadeko_ui.dart'
         EmptyState,
         ListDropdown,
         ListSwitch;
+import 'package:tawai/ui/widgets/dialog/library_source_dialog.dart';
 import 'package:tawai/ui/widgets/dialog/naming_format.dart';
 import 'package:tawai/utils/bridge_service.dart';
-import 'package:tawai/utils/io_service/io_service.dart';
 import 'package:tawai/utils/listenbrainz_state.dart';
 import 'package:tawai/utils/settings.dart';
 import 'package:tawai/models/recommendation_source.dart';
@@ -26,32 +26,6 @@ class SettingsLibraryTab extends StatefulWidget {
   @override
   State<SettingsLibraryTab> createState() => _SettingsLibraryTabState();
 }
-
-String _redactUrl(String url) {
-  if (url.startsWith('tawai://')) {
-    final body = url.substring('tawai://'.length);
-    final hostPort = body.contains('@') ? body.split('@').first : body;
-    final sourceId = RegExp(r'source_id=([^&]*)').firstMatch(body)?.group(1);
-    return hostPort +
-        (sourceId == null || sourceId.isEmpty ? '' : '?source_id=$sourceId');
-  }
-  final at = url.lastIndexOf('@');
-  return at >= 0 ? url.substring(at + 1) : url;
-}
-
-String _stripScheme(String raw) {
-  final t = raw.trim();
-  final noScheme = t.replaceAll(
-    RegExp(r'^https?://', caseSensitive: false),
-    '',
-  );
-  return noScheme.replaceAll(RegExp(r'/+$'), '');
-}
-
-String _schemeOfRaw(String raw) =>
-    RegExp(r'^https://', caseSensitive: false).hasMatch(raw.trim())
-    ? 'https'
-    : 'http';
 
 class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
   List<LibrarySourceInfo> _sources = [];
@@ -95,9 +69,9 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
   }
 
   Future<void> _showAddSourceDialog() async {
-    final results = await showDialog<List<_AddSourceResult>>(
+    final results = await showDialog<List<LibrarySourceFormResult>>(
       context: context,
-      builder: (context) => const _AddSourceDialog(),
+      builder: (context) => const LibrarySourceDialog(),
     );
     if (results == null || results.isEmpty) return;
 
@@ -107,17 +81,60 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
         result.urls,
         result.name,
         sourceType: result.sourceType,
+        accessRule: result.accessRule,
+        rules: result.rules,
       );
       if (added) anyAdded = true;
     }
     if (anyAdded) await _loadSources();
   }
 
+  Future<void> _editSource(LibrarySourceInfo source) async {
+    final results = await showDialog<List<LibrarySourceFormResult>>(
+      context: context,
+      builder: (context) => LibrarySourceDialog(source: source),
+    );
+    if (results == null || results.isEmpty || !mounted) return;
+    final result = results.first;
+    try {
+      final ok = await ScanService.instance.updateSource(
+        source.id,
+        name: result.name,
+        accessRule: result.accessRule,
+        rules: result.rules,
+      );
+      if (!mounted) return;
+      if (ok) {
+        await _loadSources();
+        if (!mounted) return;
+        AppSnackBar.show(
+          context,
+          'Source "${result.name}" updated',
+          type: SnackType.success,
+        );
+      } else {
+        AppSnackBar.show(
+          context,
+          'Failed to update source "${result.name}"',
+          type: SnackType.error,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AppSnackBar.show(
+          context,
+          'Failed to update source "${result.name}": $e',
+          type: SnackType.error,
+        );
+      }
+    }
+  }
+
   Future<void> _removeSource(LibrarySourceInfo source) async {
     if (_removingSourceId != null) return;
     final sourceName = source.name.isNotEmpty
         ? source.name
-        : (source.urls.isNotEmpty ? _redactUrl(source.urls.first) : '');
+        : (source.urls.isNotEmpty ? redactSourceUrl(source.urls.first) : '');
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -318,6 +335,11 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
         else
           ...List.generate(_sources.length, (i) {
             final source = _sources[i];
+            final currentUser = SettingsManager.currentUser.value;
+            final canEdit =
+                currentUser != null &&
+                (currentUser.role == 'admin' ||
+                    currentUser.id == source.ownerId);
             final isLocal = source.sourceType == 'local';
             final icon = isLocal
                 ? Icons.folder_outlined
@@ -337,7 +359,7 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
                         source.name.isNotEmpty
                             ? source.name
                             : (source.urls.isNotEmpty
-                                  ? _redactUrl(source.urls.first)
+                                  ? redactSourceUrl(source.urls.first)
                                   : ''),
                         style: textTheme.bodyMedium,
                         overflow: TextOverflow.ellipsis,
@@ -369,33 +391,46 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
                   ],
                 ),
                 subtitle: Text(
-                  source.urls.map(_redactUrl).join(' → '),
+                  source.urls.map(redactSourceUrl).join(' → '),
                   style: textTheme.bodySmall,
                   overflow: TextOverflow.ellipsis,
                 ),
-                trailing: IconButton(
-                  icon: _removingSourceId == source.id
-                      ? SizedBox(
-                          width:
-                              AppTheme.spaceSM *
-                              2 *
-                              AppTheme.spaceScale(context),
-                          height:
-                              AppTheme.spaceSM *
-                              2 *
-                              AppTheme.spaceScale(context),
-                          child: const CircularProgressIndicator(
-                            strokeWidth: 2,
-                          ),
-                        )
-                      : Icon(
-                          Icons.remove_circle_outline,
-                          color: colorScheme.error,
-                        ),
-                  onPressed: _removingSourceId != null
-                      ? null
-                      : () => _removeSource(source),
-                  tooltip: 'Remove source',
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (canEdit)
+                      IconButton(
+                        icon: const Icon(Icons.edit_outlined),
+                        onPressed: _removingSourceId != null
+                            ? null
+                            : () => _editSource(source),
+                        tooltip: 'Edit source',
+                      ),
+                    IconButton(
+                      icon: _removingSourceId == source.id
+                          ? SizedBox(
+                              width:
+                                  AppTheme.spaceSM *
+                                  2 *
+                                  AppTheme.spaceScale(context),
+                              height:
+                                  AppTheme.spaceSM *
+                                  2 *
+                                  AppTheme.spaceScale(context),
+                              child: const CircularProgressIndicator(
+                                strokeWidth: 2,
+                              ),
+                            )
+                          : Icon(
+                              Icons.remove_circle_outline,
+                              color: colorScheme.error,
+                            ),
+                      onPressed: _removingSourceId != null
+                          ? null
+                          : () => _removeSource(source),
+                      tooltip: 'Remove source',
+                    ),
+                  ],
                 ),
               ),
             );
@@ -697,635 +732,6 @@ class _SettingsLibraryTabState extends State<SettingsLibraryTab> {
           style: textTheme.bodySmall?.copyWith(
             color: colorScheme.onSurfaceVariant,
           ),
-        ),
-      ],
-    );
-  }
-}
-
-class _AddSourceResult {
-  final List<String> urls;
-  final String name;
-  final String sourceType;
-  _AddSourceResult({
-    required this.urls,
-    required this.name,
-    required this.sourceType,
-  });
-}
-
-class _AddSourceDialog extends StatefulWidget {
-  const _AddSourceDialog();
-
-  @override
-  State<_AddSourceDialog> createState() => _AddSourceDialogState();
-}
-
-class _AddSourceDialogState extends State<_AddSourceDialog> {
-  String _sourceType = 'local';
-  String _localPath = '';
-
-  late final TextEditingController _urlCtrl;
-  late final TextEditingController _usernameCtrl;
-  late final TextEditingController _passwordCtrl;
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _tawaiServersCtrl;
-  late final TextEditingController _tawaiApiKeyCtrl;
-
-  List<JellyfinLibraryInfo> _jellyfinLibraries = [];
-  Set<String> _selectedLibraryIds = {};
-  bool _testing = false;
-  String? _testError;
-  bool _tawaiSourcesEmpty = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _urlCtrl = TextEditingController();
-    _usernameCtrl = TextEditingController();
-    _passwordCtrl = TextEditingController();
-    _nameCtrl = TextEditingController();
-    _tawaiServersCtrl = TextEditingController();
-    _tawaiApiKeyCtrl = TextEditingController();
-    _urlCtrl.addListener(_onFieldChanged);
-    _usernameCtrl.addListener(_onFieldChanged);
-    _passwordCtrl.addListener(_onFieldChanged);
-    _tawaiServersCtrl.addListener(_onFieldChanged);
-    _tawaiApiKeyCtrl.addListener(_onFieldChanged);
-  }
-
-  void _onFieldChanged() => setState(() {});
-
-  @override
-  void dispose() {
-    _urlCtrl.removeListener(_onFieldChanged);
-    _usernameCtrl.removeListener(_onFieldChanged);
-    _passwordCtrl.removeListener(_onFieldChanged);
-    _tawaiServersCtrl.removeListener(_onFieldChanged);
-    _tawaiApiKeyCtrl.removeListener(_onFieldChanged);
-    _urlCtrl.dispose();
-    _usernameCtrl.dispose();
-    _passwordCtrl.dispose();
-    _nameCtrl.dispose();
-    _tawaiServersCtrl.dispose();
-    _tawaiApiKeyCtrl.dispose();
-    super.dispose();
-  }
-
-  String _schemeOf(String raw) => _schemeOfRaw(raw);
-
-  String _tawaiUrl(String raw, String key, String sid) {
-    final clean = _stripScheme(raw);
-    final sidT = sid.trim();
-    final query = sidT.isEmpty
-        ? 'scheme=${_schemeOf(raw)}'
-        : 'source_id=$sidT&scheme=${_schemeOf(raw)}';
-    return 'tawai://$clean@${key.trim()}?$query';
-  }
-
-  Future<void> _pickFolder() async {
-    final uri = await IOServiceFactory.create().pickDirectory(
-      context,
-      initialPath: _localPath.isNotEmpty ? _localPath : null,
-    );
-    if (uri != null) {
-      final path = directoryPathFromUri(uri);
-      setState(() {
-        _localPath = path;
-        if (_nameCtrl.text.isEmpty) _nameCtrl.text = path.split('/').last;
-      });
-    }
-  }
-
-  Future<void> _testConnection() async {
-    final urls = <String>[];
-
-    if (_sourceType == 'tawai') {
-      final servers = _tawaiServersCtrl.text
-          .split(',')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      if (servers.isEmpty) {
-        const msg = 'No server address provided';
-        setState(() {
-          _testing = false;
-          _testError = msg;
-        });
-        AppSnackBar.show(context, msg, type: SnackType.error);
-        return;
-      }
-      if (_tawaiApiKeyCtrl.text.trim().isEmpty) {
-        const msg = 'No API key provided';
-        setState(() {
-          _testing = false;
-          _testError = msg;
-        });
-        AppSnackBar.show(context, msg, type: SnackType.error);
-        return;
-      }
-      for (final server in servers) {
-        urls.add(_tawaiUrl(server, _tawaiApiKeyCtrl.text, ''));
-      }
-    } else {
-      final hosts = _urlCtrl.text
-          .split(',')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      if (hosts.isEmpty) {
-        const msg = 'No server URL provided';
-        setState(() {
-          _testing = false;
-          _testError = msg;
-        });
-        AppSnackBar.show(context, msg, type: SnackType.error);
-        return;
-      }
-      for (final host in hosts) {
-        final clean = _stripScheme(host);
-        urls.add(
-          '${_schemeOf(host)}://${_usernameCtrl.text}:${_passwordCtrl.text}@$clean',
-        );
-      }
-    }
-
-    setState(() {
-      _testing = true;
-      _testError = null;
-      _jellyfinLibraries = [];
-      _selectedLibraryIds = {};
-      _tawaiSourcesEmpty = false;
-    });
-
-    try {
-      final res = await BridgeService.instance.testSource(_sourceType, urls);
-      if (!mounted) return;
-
-      final reachable = res.results.where((r) => r.reachable).toList();
-      final failed = res.results.where((r) => !r.reachable).toList();
-
-      setState(() {
-        _testing = false;
-        if (res.libraries.isNotEmpty) {
-          _jellyfinLibraries = res.libraries;
-          _selectedLibraryIds = res.libraries.map((l) => l.id).toSet();
-        }
-      });
-
-      if (_sourceType == 'tawai' &&
-          reachable.isNotEmpty &&
-          res.libraries.isEmpty) {
-        setState(() => _tawaiSourcesEmpty = true);
-        AppSnackBar.show(
-          context,
-          'Connected, but no library sources are accessible with this '
-          'API key.',
-          type: SnackType.info,
-        );
-      }
-
-      if (failed.isNotEmpty) {
-        final failedLabels = failed.map((r) {
-          final label = _redactUrl(r.url);
-          final detail = r.error;
-          return (detail == null || detail.isEmpty)
-              ? label
-              : '$label — $detail';
-        }).toList();
-        if (reachable.isEmpty) {
-          setState(() {
-            _testError = 'All servers unreachable: ${failedLabels.join(', ')}';
-          });
-          AppSnackBar.show(
-            context,
-            'Unable to reach any server:\n${failedLabels.join('\n')}',
-            type: SnackType.error,
-          );
-        } else {
-          setState(() {
-            _testError =
-                '${failed.length} of ${urls.length} server(s) unreachable: '
-                '${failedLabels.join(', ')}. Reachable servers act as fallbacks.';
-          });
-          AppSnackBar.show(
-            context,
-            '${failed.length} of ${urls.length} server(s) unreachable:\n'
-            '${failedLabels.join('\n')}\nReachable servers act as fallbacks.',
-            type: SnackType.error,
-          );
-        }
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _testing = false;
-        _testError = e.toString();
-      });
-      AppSnackBar.show(context, e.toString(), type: SnackType.error);
-    }
-  }
-
-  void _submit() {
-    if (_sourceType == 'local' && _localPath.isEmpty) return;
-
-    final results = <_AddSourceResult>[];
-    final name = _nameCtrl.text;
-
-    if (_sourceType == 'local') {
-      results.add(
-        _AddSourceResult(
-          urls: [_localPath],
-          name: name.isNotEmpty ? name : _localPath.split('/').last,
-          sourceType: _sourceType,
-        ),
-      );
-      if (mounted) Navigator.of(context).pop(results);
-      return;
-    }
-
-    if (_sourceType == 'tawai') {
-      final servers = _tawaiServersCtrl.text
-          .split(',')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      if (servers.isEmpty) {
-        AppSnackBar.show(
-          context,
-          'Enter at least one server address',
-          type: SnackType.error,
-        );
-        return;
-      }
-      final selected = _jellyfinLibraries
-          .where((lib) => _selectedLibraryIds.contains(lib.id))
-          .toList();
-      if (selected.isEmpty) {
-        AppSnackBar.show(
-          context,
-          'Select at least one library source from the test results',
-          type: SnackType.error,
-        );
-        return;
-      }
-      final hostName = _stripScheme(servers.first).split(':').first;
-      for (final lib in selected) {
-        final urls = <String>[
-          _localPath,
-          for (final server in servers)
-            _tawaiUrl(server, _tawaiApiKeyCtrl.text, lib.id),
-        ];
-        final srcName = name.isNotEmpty
-            ? '$name - ${lib.name}'
-            : '$hostName - ${lib.name}';
-        results.add(
-          _AddSourceResult(urls: urls, name: srcName, sourceType: _sourceType),
-        );
-      }
-      if (mounted) Navigator.of(context).pop(results);
-      return;
-    }
-
-    final hosts = _urlCtrl.text
-        .split(',')
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
-    if (hosts.isEmpty) {
-      AppSnackBar.show(
-        context,
-        'Enter at least one server address',
-        type: SnackType.error,
-      );
-      return;
-    }
-    final baseUrls = [
-      for (final host in hosts)
-        '${_schemeOf(host)}://${_usernameCtrl.text}:${_passwordCtrl.text}@${_stripScheme(host)}',
-    ];
-    final defaultName = _stripScheme(hosts.first).split(':').first;
-
-    if (_jellyfinLibraries.isNotEmpty) {
-      for (final lib in _jellyfinLibraries) {
-        if (!_selectedLibraryIds.contains(lib.id)) continue;
-        final urls = [
-          for (final baseUrl in baseUrls) '$baseUrl?libraryId=${lib.id}',
-        ];
-        final srcName = name.isNotEmpty
-            ? '$name - ${lib.name}'
-            : '$defaultName - ${lib.name}';
-        results.add(
-          _AddSourceResult(urls: urls, name: srcName, sourceType: _sourceType),
-        );
-      }
-    } else {
-      results.add(
-        _AddSourceResult(
-          urls: baseUrls,
-          name: name.isNotEmpty ? name : defaultName,
-          sourceType: _sourceType,
-        ),
-      );
-    }
-
-    if (mounted) Navigator.of(context).pop(results);
-  }
-
-  bool get _fieldsFilled =>
-      _urlCtrl.text.trim().isNotEmpty &&
-      _usernameCtrl.text.isNotEmpty &&
-      _passwordCtrl.text.isNotEmpty;
-
-  bool get _tawaiFieldsFilled =>
-      _tawaiServersCtrl.text.trim().isNotEmpty &&
-      _tawaiApiKeyCtrl.text.trim().isNotEmpty;
-
-  int _addCount() {
-    if (_sourceType == 'local') return 1;
-    if (_sourceType == 'tawai' || _jellyfinLibraries.isNotEmpty) {
-      return _selectedLibraryIds.length;
-    }
-    return 1;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    final canSubmit = _sourceType == 'local'
-        ? _localPath.isNotEmpty
-        : _sourceType == 'tawai'
-        ? _localPath.isNotEmpty &&
-              _tawaiFieldsFilled &&
-              _selectedLibraryIds.isNotEmpty
-        : _fieldsFilled;
-
-    final canTest = _sourceType == 'tawai' ? _tawaiFieldsFilled : _fieldsFilled;
-
-    return AlertDialog(
-      title: const Text('Add Library Source'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Source Type', style: textTheme.labelMedium),
-            SizedBox(height: AppTheme.spaceSM * AppTheme.spaceScale(context)),
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(
-                  value: 'local',
-                  label: Text('Local Folder'),
-                  icon: Icon(Icons.folder_outlined),
-                ),
-                ButtonSegment(
-                  value: 'jellyfin',
-                  label: Text('Jellyfin'),
-                  icon: Icon(Icons.dns_outlined),
-                ),
-                ButtonSegment(
-                  value: 'tawai',
-                  label: Text('Tawai'),
-                  icon: Icon(Icons.cloud_outlined),
-                ),
-              ],
-              selected: {_sourceType},
-              onSelectionChanged: (v) => setState(() {
-                _sourceType = v.first;
-                _testError = null;
-                _jellyfinLibraries = [];
-                _selectedLibraryIds = {};
-                _tawaiSourcesEmpty = false;
-              }),
-            ),
-            SizedBox(
-              height: AppTheme.spaceSM * 2 * AppTheme.spaceScale(context),
-            ),
-
-            if (_sourceType == 'local') ...[
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _localPath.isEmpty ? 'No folder selected' : _localPath,
-                      style: textTheme.bodySmall,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  SizedBox(
-                    width: AppTheme.spaceSM * AppTheme.spaceScale(context),
-                  ),
-                  OutlinedButton(
-                    onPressed: _pickFolder,
-                    child: const Text('Browse'),
-                  ),
-                ],
-              ),
-            ] else ...[
-              if (_sourceType == 'jellyfin') ...[
-                TextField(
-                  controller: _urlCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Server URL',
-                    hintText:
-                        'https://jellyfin.local:8096, http://192.168.1.5:8096',
-                    helperText:
-                        'Multiple server URLs separated by commas. First is '
-                        'preferred (e.g. home network), the rest are used as '
-                        'fallbacks. Include http:// or https://; plain hosts '
-                        'default to http.',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  onChanged: (_) => _testError = null,
-                ),
-                SizedBox(
-                  height: AppTheme.spaceMD * AppTheme.spaceScale(context),
-                ),
-                TextField(
-                  controller: _usernameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Username',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  onChanged: (_) => _testError = null,
-                ),
-                SizedBox(
-                  height: AppTheme.spaceMD * AppTheme.spaceScale(context),
-                ),
-                TextField(
-                  controller: _passwordCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Password',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  obscureText: true,
-                  onChanged: (_) => _testError = null,
-                ),
-              ] else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        _localPath.isEmpty
-                            ? 'No backup folder selected'
-                            : _localPath,
-                        style: textTheme.bodySmall,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    SizedBox(
-                      width: AppTheme.spaceSM * AppTheme.spaceScale(context),
-                    ),
-                    OutlinedButton(
-                      onPressed: _pickFolder,
-                      child: const Text('Browse'),
-                    ),
-                  ],
-                ),
-                SizedBox(
-                  height: AppTheme.spaceMD * AppTheme.spaceScale(context),
-                ),
-                TextField(
-                  controller: _tawaiServersCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Server Addresses',
-                    hintText: 'https://ac.ex.com:443, https://ac.ss.com:443, http://127.0.0.1:8181',
-                    helperText:
-                        'Multiple server URLs separated by commas. First is '
-                        'preferred (e.g. home network), the rest are used as '
-                        'fallbacks (e.g. remote network). Include http:// or '
-                        'https://; plain hosts default to http. Test the '
-                        'connection to list the library sources to add.',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  onChanged: (_) => _testError = null,
-                ),
-                SizedBox(
-                  height: AppTheme.spaceMD * AppTheme.spaceScale(context),
-                ),
-                TextField(
-                  controller: _tawaiApiKeyCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'API Key',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  obscureText: true,
-                  onChanged: (_) => _testError = null,
-                ),
-              ],
-              SizedBox(height: AppTheme.spaceMD * AppTheme.spaceScale(context)),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: canTest ? _testConnection : null,
-                  icon: _testing
-                      ? SizedBox(
-                          width:
-                              AppTheme.spaceSM *
-                              2 *
-                              AppTheme.spaceScale(context),
-                          height:
-                              AppTheme.spaceSM *
-                              2 *
-                              AppTheme.spaceScale(context),
-                          child: const CircularProgressIndicator(
-                            strokeWidth: 2,
-                          ),
-                        )
-                      : const Icon(Icons.wifi_find),
-                  label: Text(_testing ? 'Testing...' : 'Test Connection'),
-                ),
-              ),
-              if (_testError != null) ...[
-                SizedBox(
-                  height: AppTheme.spaceSM * AppTheme.spaceScale(context),
-                ),
-                Text(
-                  _testError!,
-                  style: textTheme.bodySmall?.copyWith(
-                    color: colorScheme.error,
-                  ),
-                ),
-              ],
-              if (_sourceType == 'tawai' && _tawaiSourcesEmpty) ...[
-                SizedBox(
-                  height: AppTheme.spaceSM * AppTheme.spaceScale(context),
-                ),
-                Text(
-                  'Connected, but no library sources are accessible with this '
-                  'API key on the selected server.',
-                  style: textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              if (_jellyfinLibraries.isNotEmpty) ...[
-                SizedBox(
-                  height: AppTheme.spaceMD * AppTheme.spaceScale(context),
-                ),
-                Text(
-                  _sourceType == 'tawai'
-                      ? 'Library Sources'
-                      : 'Music Libraries',
-                  style: textTheme.labelMedium,
-                ),
-                SizedBox(
-                  height: AppTheme.spaceXS * AppTheme.spaceScale(context),
-                ),
-                ..._jellyfinLibraries.map(
-                  (lib) => CheckboxListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    title: Text(
-                      lib.name.isNotEmpty ? lib.name : lib.id,
-                      style: textTheme.bodySmall,
-                    ),
-                    value: _selectedLibraryIds.contains(lib.id),
-                    onChanged: (checked) {
-                      setState(() {
-                        if (checked == true) {
-                          _selectedLibraryIds.add(lib.id);
-                        } else {
-                          _selectedLibraryIds.remove(lib.id);
-                        }
-                      });
-                    },
-                  ),
-                ),
-              ],
-            ],
-
-            SizedBox(
-              height: AppTheme.spaceSM * 2 * AppTheme.spaceScale(context),
-            ),
-            TextField(
-              controller: _nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Source Name',
-                hintText: 'My Music',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: canSubmit ? _submit : null,
-          child: Text('Add${_addCount() > 1 ? ' (${_addCount()})' : ''}'),
         ),
       ],
     );

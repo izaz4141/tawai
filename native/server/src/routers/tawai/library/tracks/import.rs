@@ -76,7 +76,7 @@ pub async fn handle_import_track(
     let Some(source) = accessible.into_iter().find(|s| s.id == source_id) else {
         return (StatusCode::FORBIDDEN, "Library source is not accessible").into_response();
     };
-    if !tawai_core::libsources::is_editable(&source.source_type) {
+    if !source.rules.is_editable(&source.source_type) {
         return (
             StatusCode::BAD_REQUEST,
             format!("source is not editable: {}", source.source_type),

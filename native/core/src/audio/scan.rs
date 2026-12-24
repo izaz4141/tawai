@@ -665,7 +665,7 @@ pub async fn run_scan(
             }
 
             if (track.track_gain.is_none() || track.track_peak.is_none())
-                && crate::libsources::is_editable(&source.source_type)
+                && source.rules.is_editable(&source.source_type)
             {
                 match ffmpeg::measure_loudness(&track.file_path).await {
                     Ok(m) => {
@@ -753,6 +753,17 @@ pub async fn run_scan(
                     }
                 }
                 InsertOutcome::Duplicate => {
+                    if source.rules.read_only {
+                        stream_log(
+                            &log_tx,
+                            "WARN",
+                            format!(
+                                "Skipping duplicate cleanup for read-only source '{}': {}",
+                                source.name, file_path
+                            ),
+                        );
+                        continue;
+                    }
                     // A surviving copy exists (or was kept this scan) — remove this file.
                     // `mirror_remote = false`: scan-time cleanup must never propagate
                     // the delete back to a remote server's shared copy.

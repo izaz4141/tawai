@@ -226,7 +226,7 @@ pub async fn download(
     let dest = Path::new(dest_path);
     let editable_sources = library_source::list_all_sources(pool, master_key).await?;
     let local_source = editable_sources.iter().find(|s| {
-        crate::libsources::is_editable(&s.source_type)
+        s.rules.is_editable(&s.source_type)
             && s.urls.iter().any(|u| {
                 if s.source_type == "tawai" && u.starts_with("tawai://") {
                     return false;

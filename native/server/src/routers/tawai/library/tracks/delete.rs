@@ -51,7 +51,7 @@ pub async fn handle_delete_track(
             let message = e.to_string();
             let status = if message.contains("not found") || message.contains("has no source") {
                 StatusCode::NOT_FOUND
-            } else if message.contains("does not have access") {
+            } else if message.contains("does not have access") || message.contains("read-only") {
                 StatusCode::FORBIDDEN
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR

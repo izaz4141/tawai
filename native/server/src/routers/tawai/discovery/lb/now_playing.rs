@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, State},
     response::IntoResponse,
 };
-use tawai_core::db::{account, history, library};
+use tawai_core::db::{account, history, library, library_source};
 use tawai_core::discovery::listenbrainz;
 use tawai_core::signals::playback::{UpdateNowPlayingRequest, UpdateNowPlayingResponse};
 
@@ -47,19 +47,26 @@ pub async fn handle_update_now_playing(
 
     match library::lookup_track(db.pool(), &payload.track_id).await {
         Ok(Some(track)) => {
-            let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
-            if let Some(lb_token) = token {
-                let client = state.context.client().clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        listenbrainz::update_now_playing(&client, &lb_token, &track).await
-                    {
-                        tawai_core::utils::logger::error(&format!(
-                            "update now playing failed: {}",
-                            e
-                        ));
-                    }
-                });
+            let rules = library_source::get_rules_by_track_id(db.pool(), &payload.track_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if rules.now_playing {
+                let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
+                if let Some(lb_token) = token {
+                    let client = state.context.client().clone();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            listenbrainz::update_now_playing(&client, &lb_token, &track).await
+                        {
+                            tawai_core::utils::logger::error(&format!(
+                                "update now playing failed: {}",
+                                e
+                            ));
+                        }
+                    });
+                }
             }
             Json(UpdateNowPlayingResponse {
                 id: payload.id,

@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 use crate::db::database::DatabasePool;
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
 
@@ -87,6 +88,7 @@ pub async fn add_source(
     name: &str,
     source_type: &str,
     access_rule: &str,
+    rules: &SourceRules,
     master_key: &KeyBytes,
 ) -> std::result::Result<String, AddSourceError> {
     let id = federated_source_id(source_type, urls);
@@ -99,6 +101,7 @@ pub async fn add_source(
                 name,
                 source_type,
                 access_rule,
+                rules,
                 master_key,
                 id.as_deref(),
             )
@@ -112,6 +115,7 @@ pub async fn add_source(
                 name,
                 source_type,
                 access_rule,
+                rules,
                 master_key,
                 id.as_deref(),
             )
@@ -148,7 +152,7 @@ pub async fn list_editable_sources(
     let accessible = list_accessible_sources(pool, user_id, role, master_key).await?;
     Ok(accessible
         .into_iter()
-        .filter(|s| crate::libsources::is_editable(&s.source_type))
+        .filter(|s| s.rules.is_editable(&s.source_type))
         .collect())
 }
 
@@ -343,5 +347,74 @@ pub async fn touch_source_sync_at(pool: &DatabasePool, source_id: &str) -> Resul
         DatabasePool::Postgres(p) => {
             super::library_source_pg::touch_source_sync_at(p, source_id).await
         }
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library_source.get_rules_by_track_id",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_rules_by_track_id"),
+    err
+)]
+pub async fn get_rules_by_track_id(
+    pool: &DatabasePool,
+    track_id: &str,
+) -> Result<Option<SourceRules>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_source_sq::get_rules_by_track_id(p, track_id).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_source_pg::get_rules_by_track_id(p, track_id).await
+        }
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library_source.update_source",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "update_source"),
+    err
+)]
+pub async fn update_source(
+    pool: &DatabasePool,
+    source_id: &str,
+    name: &str,
+    access_rule: &str,
+    rules: &SourceRules,
+) -> Result<bool> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_source_sq::update_source(p, source_id, name, access_rule, rules).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_source_pg::update_source(p, source_id, name, access_rule, rules).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_access_source;
+
+    #[test]
+    fn access_rule_all_allows_everyone() {
+        assert!(can_access_source("owner-1", "user-1", "user", "all"));
+    }
+
+    #[test]
+    fn access_rule_admin_allows_admin_and_owner_only() {
+        assert!(can_access_source("owner-1", "admin-1", "admin", "role:admin"));
+        assert!(can_access_source("owner-1", "owner-1", "user", "role:admin"));
+        assert!(!can_access_source("owner-1", "user-1", "user", "role:admin"));
+    }
+
+    #[test]
+    fn access_rule_users_allows_listed_users_and_owner() {
+        let rule = r#"["user-1","user-2"]"#;
+        assert!(can_access_source("owner-1", "user-1", "user", rule));
+        assert!(can_access_source("owner-1", "user-2", "user", rule));
+        assert!(can_access_source("owner-1", "owner-1", "user", rule));
+        assert!(!can_access_source("owner-1", "user-3", "user", rule));
     }
 }

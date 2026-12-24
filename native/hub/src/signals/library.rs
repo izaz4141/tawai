@@ -435,6 +435,8 @@ pub struct AddLibrarySourceRequest {
     pub urls: Vec<String>,
     pub name: String,
     pub source_type: String,
+    pub access_rule: String,
+    pub rules: SourceRulesPatchInfo,
 }
 
 #[derive(Serialize, RustSignal)]
@@ -479,10 +481,75 @@ impl From<tawai_core::signals::library::LibrarySourceInfo> for LibrarySourceInfo
             last_sync_at: s.last_sync_at,
             owner_id: s.owner_id,
             access_rule: s.access_rule,
+            rules: s.rules.into(),
             created_at: s.created_at,
             updated_at: s.updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, SignalPiece)]
+pub struct SourceRulesInfo {
+    pub record_history: bool,
+    pub scrobble: bool,
+    pub now_playing: bool,
+    pub read_only: bool,
+    pub propagate_deletes: bool,
+    pub auto_scan: bool,
+}
+
+impl From<tawai_core::libsources::rule::SourceRules> for SourceRulesInfo {
+    fn from(r: tawai_core::libsources::rule::SourceRules) -> Self {
+        Self {
+            record_history: r.record_history,
+            scrobble: r.scrobble,
+            now_playing: r.now_playing,
+            read_only: r.read_only,
+            propagate_deletes: r.propagate_deletes,
+            auto_scan: r.auto_scan,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, SignalPiece)]
+#[serde(default)]
+pub struct SourceRulesPatchInfo {
+    pub record_history: Option<bool>,
+    pub scrobble: Option<bool>,
+    pub now_playing: Option<bool>,
+    pub read_only: Option<bool>,
+    pub propagate_deletes: Option<bool>,
+    pub auto_scan: Option<bool>,
+}
+
+impl From<SourceRulesPatchInfo> for tawai_core::libsources::rule::SourceRulesPatch {
+    fn from(p: SourceRulesPatchInfo) -> Self {
+        Self {
+            record_history: p.record_history,
+            scrobble: p.scrobble,
+            now_playing: p.now_playing,
+            read_only: p.read_only,
+            propagate_deletes: p.propagate_deletes,
+            auto_scan: p.auto_scan,
+        }
+    }
+}
+
+#[derive(Deserialize, DartSignal)]
+pub struct UpdateLibrarySourceRequest {
+    pub id: String,
+    pub user_id: String,
+    pub source_id: String,
+    pub name: Option<String>,
+    pub access_rule: Option<String>,
+    #[serde(default)]
+    pub rules: SourceRulesPatchInfo,
+}
+
+#[derive(Serialize, RustSignal)]
+pub struct UpdateLibrarySourceResponse {
+    pub id: String,
+    pub success: bool,
 }
 
 #[derive(Deserialize, DartSignal)]
@@ -561,6 +628,7 @@ pub struct LibrarySourceInfo {
     pub last_sync_at: Option<String>,
     pub owner_id: String,
     pub access_rule: String,
+    pub rules: SourceRulesInfo,
     pub created_at: String,
     pub updated_at: String,
 }

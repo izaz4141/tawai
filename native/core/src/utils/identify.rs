@@ -182,7 +182,7 @@ pub async fn apply_identification(
     if !library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule) {
         return Err(anyhow!("No access to the library source: {}", source.name));
     }
-    if !crate::libsources::is_editable(&source.source_type) {
+    if !source.rules.is_editable(&source.source_type) {
         return Err(anyhow!(
             "Cannot apply identification to non-editable source: {}",
             source.source_type
@@ -669,7 +669,7 @@ pub async fn preview_naming(
         return file_path.to_string();
     }
 
-    if !libsources::is_editable(&source.source_type) {
+    if !source.rules.is_editable(&source.source_type) {
         return local_path;
     }
 

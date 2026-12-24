@@ -7,7 +7,7 @@ use axum::{
 
 use tawai_core::{
     audio,
-    db::library,
+    db::{library, library_source},
     signals::metadata::{
         ReadFileTagsBytesRequest, ReadFileTagsRequest, ReadFileTagsResponse,
         WriteFileTagsBytesRequest, WriteFileTagsBytesResponse, WriteFileTagsRequest,
@@ -68,6 +68,27 @@ pub async fn handle_write_file_tags(
 ) -> impl IntoResponse {
     let path = std::path::PathBuf::from(&body.path);
     let sync_database = body.sync_database;
+
+    if let Ok(mk) = state.master_key() {
+        let db = state.context.db().await;
+        if let Ok(Some(track)) = library::lookup_track_by_file_path(db.pool(), &body.path).await {
+            if let Ok(Some(source)) =
+                library_source::get_source_info_by_track_id(db.pool(), &track.id, &mk).await
+            {
+                if source.rules.read_only {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(WriteFileTagsResponse {
+                            id: body.id,
+                            success: false,
+                            error: Some(format!("Library source '{}' is read-only", source.name)),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
 
     let tag = audio::tags::AudioTag {
         title: body.title,

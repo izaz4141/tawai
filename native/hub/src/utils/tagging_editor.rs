@@ -254,6 +254,31 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
         let msg = signal_pack.message;
         let path = std::path::PathBuf::from(&msg.path);
 
+        if let Some(mk) = master_key_or_log(&context) {
+            let db = context.db().await;
+            if let Ok(Some(track)) = library::lookup_track_by_file_path(db.pool(), &msg.path).await
+            {
+                if let Ok(Some(source)) =
+                    tawai_core::db::library_source::get_source_info_by_track_id(
+                        db.pool(),
+                        &track.id,
+                        &mk,
+                    )
+                    .await
+                {
+                    if source.rules.read_only {
+                        WriteFileTagsResponse {
+                            id: msg.id,
+                            success: false,
+                            error: Some(format!("Library source '{}' is read-only", source.name)),
+                        }
+                        .send_signal_to_dart();
+                        continue;
+                    }
+                }
+            }
+        }
+
         let tag = audio::tags::AudioTag {
             title: msg.title,
             artist: msg.artist,

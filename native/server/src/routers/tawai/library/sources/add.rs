@@ -4,6 +4,8 @@ use axum::{
     response::IntoResponse,
 };
 use tawai_core::db::{account, library_source};
+use tawai_core::libsources::access_rule::normalize_access_rule;
+use tawai_core::libsources::rule::SourceRules;
 use tawai_core::signals::library::{AddLibrarySourceRequest, AddLibrarySourceResponse};
 
 use crate::utils::server::SharedState;
@@ -23,13 +25,34 @@ pub async fn handle_add_source(
         Err(_) => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
     };
 
+    let access_rule = match normalize_access_rule(&payload.access_rule) {
+        Ok(rule) => rule,
+        Err(e) => {
+            tawai_core::utils::logger::warn(&format!(
+                "invalid library source access rule: {e}"
+            ));
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(AddLibrarySourceResponse {
+                    id: payload.id,
+                    source_id: String::new(),
+                    success: false,
+                }),
+            )
+                .into_response();
+        }
+    };
+    let rules = payload
+        .rules
+        .apply(&SourceRules::defaults_for(&payload.source_type));
     match library_source::add_source(
         db.pool(),
         &user.id,
         &payload.urls,
         &payload.name,
         &payload.source_type,
-        "all",
+        &access_rule,
+        &rules,
         &mk,
     )
     .await

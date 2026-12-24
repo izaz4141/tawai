@@ -15,7 +15,7 @@ use crate::utils::master_key_or_log;
 
 use tawai_core::app_context::AppContext;
 use tawai_core::audio::probe::{probe_file, probe_url};
-use tawai_core::db::{database::DatabasePool, history, library};
+use tawai_core::db::{database::DatabasePool, history, library, library_source};
 use tawai_core::dclient::iprev;
 use tawai_core::discovery::listenbrainz;
 use tawai_core::utils::playback::resolve_playable_track;
@@ -282,58 +282,71 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
+        let rules = library_source::get_rules_by_track_id(db.pool(), &msg.track_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                tawai_core::libsources::rule::SourceRules::defaults_for(&msg.source)
+            });
 
-        let history_id =
-            history::record_playback(db.pool(), &msg.user_id, &msg.track_id, &msg.source).await;
-
-        match history_id {
-            Ok(hid) => {
-                if msg.source != "jellyfin"
-                    && let Some(mk) = master_key_or_log(&context)
-                {
-                    let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;
-                    if let Some(lb_token) = token {
-                        if let Ok(Some(track)) =
-                            library::lookup_track(db.pool(), &msg.track_id).await
-                        {
-                            let client = context.client().clone();
-                            let pool_clone = match db.pool() {
-                                DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
-                                DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
-                            };
-                            spawn(async move {
-                                match tawai_core::discovery::listenbrainz::scrobble(
-                                    &client, &lb_token, &track,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        let _ = history::mark_scrobbled(&pool_clone, &hid).await;
-                                    }
-                                    Err(e) => {
-                                        logger::error(&format!("scrobble failed: {}", e));
-                                    }
-                                }
-                            });
-                        }
+        let history_id = if rules.record_history {
+            match history::record_playback(db.pool(), &msg.user_id, &msg.track_id, &msg.source)
+                .await
+            {
+                Ok(hid) => Some(hid),
+                Err(e) => {
+                    logger::error(&format!("record playback failed: {}", e));
+                    ReportPlaybackResponse {
+                        id: msg.id,
+                        success: false,
                     }
+                    .send_signal_to_dart();
+                    continue;
                 }
-
-                ReportPlaybackResponse {
-                    id: msg.id,
-                    success: true,
-                }
-                .send_signal_to_dart();
             }
-            Err(e) => {
-                logger::error(&format!("record playback failed: {}", e));
-                ReportPlaybackResponse {
-                    id: msg.id,
-                    success: false,
+        } else {
+            None
+        };
+
+        if rules.scrobble
+            && let Some(mk) = master_key_or_log(&context)
+        {
+            let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;
+            if let Some(lb_token) = token {
+                if let Ok(Some(track)) = library::lookup_track(db.pool(), &msg.track_id).await {
+                    let client = context.client().clone();
+                    let pool_clone = match db.pool() {
+                        DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
+                        DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
+                    };
+                    spawn(async move {
+                        match tawai_core::discovery::listenbrainz::scrobble(
+                            &client, &lb_token, &track,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                if let Some(hid) = history_id
+                                    && let Err(e) = history::mark_scrobbled(&pool_clone, &hid).await
+                                {
+                                    logger::error(&format!("mark scrobbled failed: {}", e));
+                                }
+                            }
+                            Err(e) => {
+                                logger::error(&format!("scrobble failed: {}", e));
+                            }
+                        }
+                    });
                 }
-                .send_signal_to_dart();
             }
         }
+
+        ReportPlaybackResponse {
+            id: msg.id,
+            success: true,
+        }
+        .send_signal_to_dart();
     }
 }
 
@@ -345,7 +358,14 @@ pub async fn handle_update_now_playing(context: Arc<AppContext>) {
 
         match library::lookup_track(db.pool(), &msg.track_id).await {
             Ok(Some(track)) => {
-                if let Some(mk) = master_key_or_log(&context) {
+                let rules = library_source::get_rules_by_track_id(db.pool(), &msg.track_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if rules.now_playing
+                    && let Some(mk) = master_key_or_log(&context)
+                {
                     let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;
 
                     if let Some(lb_token) = token {

@@ -1,6 +1,8 @@
+pub mod access_rule;
 pub mod jellyfin;
 pub mod local;
 pub mod recommendation;
+pub mod rule;
 pub mod tawai;
 
 pub use recommendation::{ALL_RECOMMENDATION_SOURCES, ApiType, RecommendationSource};

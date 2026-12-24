@@ -777,6 +777,10 @@ pub async fn delete_track(
         );
     }
 
+    if source.rules.read_only {
+        anyhow::bail!("Library source '{}' is read-only", source.name);
+    }
+
     let track = lookup_track(pool, track_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Track {} not found", track_id))?;
@@ -790,7 +794,13 @@ pub async fn delete_track(
             .await
         {
             parser
-                .delete(pool, &track.file_path, &url, &source.urls, true)
+                .delete(
+                    pool,
+                    &track.file_path,
+                    &url,
+                    &source.urls,
+                    source.rules.propagate_deletes,
+                )
                 .await?;
         }
     }

@@ -295,7 +295,7 @@ pub async fn import_into_source(
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> Result<String> {
-    if !crate::libsources::is_editable(&source.source_type) {
+    if !source.rules.is_editable(&source.source_type) {
         anyhow::bail!(
             "cannot import into non-editable source: {}",
             source.source_type
