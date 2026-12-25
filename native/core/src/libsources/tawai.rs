@@ -1037,6 +1037,12 @@ impl TawaiParser {
         log_tx: &Option<LogSender>,
     ) -> Result<ParsedTrack> {
         let dest = Path::new(file_path);
+        if read_only {
+            if !dest.is_file() {
+                anyhow::bail!("tawai read-only scan has no local backup at {file_path}");
+            }
+            return local::scan_file(dest, true);
+        }
         let resolved = match track_id {
             Some(id) => resolve_remote_track(None, &self.client, urls, Some(id), None).await,
             None if dest.is_file() => return local::scan_file(dest, read_only),
@@ -1134,9 +1140,13 @@ impl TawaiParser {
         mirror_remote: bool,
     ) -> Result<()> {
         if mirror_remote {
-            let (conn, rt) =
-                resolve_remote_track(Some(pool), &self.client, urls, None, Some(file_path)).await?;
-            let delete_url = format!("{}/api/tawai/library/tracks/{}", conn.http_base, rt.id);
+            let track_id = library::track_id_by_file_path(pool, file_path)
+                .await?
+                .context("no track row for local backup path")?;
+            let conn = pick_remote(urls, &self.client)
+                .await
+                .context("remote tawai unreachable")?;
+            let delete_url = format!("{}/api/tawai/library/tracks/{}", conn.http_base, track_id);
             let resp = self
                 .client
                 .delete(&delete_url)
@@ -1144,24 +1154,19 @@ impl TawaiParser {
                 .send()
                 .await
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "tawai remote delete request failed for {} ({}): {}",
-                        rt.id,
-                        rt.title,
-                        e
-                    )
+                    anyhow::anyhow!("tawai remote delete request failed for {}: {}", track_id, e)
                 })?;
-            if !resp.status().is_success() {
+            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
                 anyhow::bail!(
-                    "tawai remote delete failed for {} ({}): {} {}",
-                    rt.id,
-                    rt.title,
+                    "tawai remote delete failed for {}: {} {}",
+                    track_id,
                     status,
                     text
                 );
             }
+            invalidate_remote_track_caches(&conn);
         }
 
         match std::fs::remove_file(file_path) {
@@ -1561,5 +1566,75 @@ mod tests {
         assert!(diff.to_scan.is_empty());
         assert!(diff.replace_ids.is_empty());
         assert!(diff.to_delete_ids.contains("t1"));
+    }
+
+    fn wav_bytes(seconds: u32) -> Vec<u8> {
+        let sample_rate = 44_100u32;
+        let samples = sample_rate * seconds;
+        let data_len = samples * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * i as f32 / sample_rate as f32;
+            let sample = (phase.sin() * 8000.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn read_only_scan_missing_backup_errors_without_download() {
+        let missing = fixture_path("read-only-missing.wav");
+        std::fs::remove_file(&missing).ok();
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+        let err = parser
+            .scan_file(
+                "",
+                &["tawai://127.0.0.1:1?scheme=http".to_string()],
+                &as_string(&missing),
+                Some("remote-id"),
+                true,
+                &None,
+            )
+            .await
+            .expect_err("read-only scan must not download");
+        assert!(
+            err.to_string()
+                .contains("read-only scan has no local backup")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_scan_uses_existing_backup_unchanged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, wav_bytes(8)).expect("write wav");
+        let before = std::fs::read(&path).expect("read before");
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+        let parsed = parser
+            .scan_file(
+                "",
+                &["tawai://127.0.0.1:1?scheme=http".to_string()],
+                &as_string(&path),
+                Some("remote-id"),
+                true,
+                &None,
+            )
+            .await
+            .expect("read-only scan");
+        let after = std::fs::read(&path).expect("read after");
+        assert!(parsed.file_hash.is_some());
+        assert_eq!(before, after);
     }
 }

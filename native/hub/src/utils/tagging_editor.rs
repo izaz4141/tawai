@@ -349,16 +349,25 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
                 if msg.sync_database {
                     let db = context.db().await;
                     let sync_path = target.catalog_file_path.as_deref().unwrap_or(&msg.path);
-                    let sync_ok = if let Some(track_id) = target.track_id.as_deref() {
+                    let track_id = target.track_id.as_deref();
+                    let sync_ok = if let Some(track_id) = track_id {
                         match library::update_track_tags_from_audio_tag(
                             db.pool(),
                             track_id,
+                            sync_path,
                             &tag,
                             msg.clear_cover,
                         )
                         .await
                         {
-                            Ok(()) => true,
+                            Ok(true) => true,
+                            Ok(false) => {
+                                logger::warn(&format!(
+                                    "skipped library row sync after tag write for {}: track row changed",
+                                    sync_path
+                                ));
+                                false
+                            }
                             Err(e) => {
                                 logger::warn(&format!(
                                     "failed to sync library row after tag write for {}: {e}",
@@ -370,16 +379,27 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
                     } else {
                         true
                     };
-                    if sync_ok {
-                        if let Ok(hash) = tawai_core::libsources::local::hash_file(&path) {
-                            if let Err(e) =
-                                library::update_file_hash_by_path(db.pool(), sync_path, &hash).await
-                            {
-                                logger::warn(&format!(
-                                    "failed to update stored file_hash after tag write for {}: {e}",
-                                    sync_path
-                                ));
-                            }
+                    if sync_ok
+                        && let Some(track_id) = track_id
+                        && let Ok(hash) = tawai_core::libsources::local::hash_file(&path)
+                    {
+                        match library::update_file_hash_by_track_path(
+                            db.pool(),
+                            track_id,
+                            sync_path,
+                            &hash,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => logger::warn(&format!(
+                                "skipped file_hash update after tag write for {}: track row changed",
+                                sync_path
+                            )),
+                            Err(e) => logger::warn(&format!(
+                                "failed to update stored file_hash after tag write for {}: {e}",
+                                sync_path
+                            )),
                         }
                     }
                 }

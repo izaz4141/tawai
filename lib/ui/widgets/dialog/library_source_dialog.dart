@@ -224,13 +224,22 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
   }
 
   SourceRulesPatchInfo _rulesPatch() {
+    final initial = widget.source?.rules;
+    bool? changed(bool current, bool original) =>
+        initial == null || current != original ? current : null;
     return SourceRulesPatchInfo(
-      recordHistory: _recordHistory.value,
-      scrobble: _scrobble.value,
-      nowPlaying: _nowPlaying.value,
-      readOnly: _readOnly.value,
-      propagateDeletes: _propagateDeletes.value,
-      autoScan: _autoScan.value,
+      recordHistory: changed(
+        _recordHistory.value,
+        initial?.recordHistory ?? false,
+      ),
+      scrobble: changed(_scrobble.value, initial?.scrobble ?? false),
+      nowPlaying: changed(_nowPlaying.value, initial?.nowPlaying ?? false),
+      readOnly: changed(_readOnly.value, initial?.readOnly ?? false),
+      propagateDeletes: changed(
+        _propagateDeletes.value,
+        initial?.propagateDeletes ?? false,
+      ),
+      autoScan: changed(_autoScan.value, initial?.autoScan ?? false),
     );
   }
 

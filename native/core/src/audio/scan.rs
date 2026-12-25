@@ -11,6 +11,7 @@ use crate::audio::tags::derive_sort_name;
 use crate::db::database::DatabasePool;
 use crate::db::library;
 use crate::db::library::{AlbumWriteMeta, TrackTagMeta};
+use crate::db::library_source;
 use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, ScanProgress, ScanResult};
 use crate::utils::logger;
@@ -611,8 +612,32 @@ pub async fn run_scan(
                     ..Default::default()
                 },
             );
+            let current_source =
+                match library_source::get_source_by_id(pool, &source.id, master_key).await {
+                    Ok(Some(current)) => current,
+                    Ok(None) => {
+                        stream_log(
+                            &log_tx,
+                            "WARN",
+                            format!(
+                                "Source '{}' was removed during scan — skipping remaining files",
+                                source.name
+                            ),
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        stream_log(
+                            &log_tx,
+                            "ERROR",
+                            format!("Failed to reload source '{}': {}", source.name, e),
+                        );
+                        continue;
+                    }
+                };
+            let source_urls = &current_source.urls;
             let url = match resolver
-                .resolve(&source.urls, Some(&client), Some(file_path.as_str()))
+                .resolve(source_urls, Some(&client), Some(file_path.as_str()))
                 .await
             {
                 Ok(u) => u,
@@ -629,10 +654,10 @@ pub async fn run_scan(
             let mut track = match parser
                 .scan_file(
                     &url,
-                    &source.urls,
+                    source_urls,
                     file_path,
                     entry.id.as_deref(),
-                    source.rules.read_only,
+                    current_source.rules.read_only,
                     &log_tx,
                 )
                 .await
@@ -672,7 +697,9 @@ pub async fn run_scan(
             }
 
             if (track.track_gain.is_none() || track.track_peak.is_none())
-                && source.rules.is_editable(&source.source_type)
+                && current_source
+                    .rules
+                    .is_editable(&current_source.source_type)
             {
                 match ffmpeg::measure_loudness(&track.file_path).await {
                     Ok(m) => {
@@ -760,13 +787,42 @@ pub async fn run_scan(
                     }
                 }
                 InsertOutcome::Duplicate => {
-                    if source.rules.read_only {
+                    let latest_source = match library_source::get_source_by_id(
+                        pool, &source.id, master_key,
+                    )
+                    .await
+                    {
+                        Ok(Some(latest)) => latest,
+                        Ok(None) => {
+                            stream_log(
+                                &log_tx,
+                                "WARN",
+                                format!(
+                                    "Skipping duplicate cleanup for removed source '{}': {}",
+                                    source.name, file_path
+                                ),
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            stream_log(
+                                &log_tx,
+                                "ERROR",
+                                format!(
+                                    "Failed to reload source '{}' before duplicate cleanup: {}",
+                                    source.name, e
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    if latest_source.rules.read_only {
                         stream_log(
                             &log_tx,
                             "WARN",
                             format!(
                                 "Skipping duplicate cleanup for read-only source '{}': {}",
-                                source.name, file_path
+                                latest_source.name, file_path
                             ),
                         );
                         continue;
@@ -775,7 +831,7 @@ pub async fn run_scan(
                     // `mirror_remote = false`: scan-time cleanup must never propagate
                     // the delete back to a remote server's shared copy.
                     match parser
-                        .delete(pool, file_path, &url, &source.urls, false)
+                        .delete(pool, file_path, &url, &latest_source.urls, false)
                         .await
                     {
                         Ok(()) => {

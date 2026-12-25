@@ -3,6 +3,7 @@ use sqlx::{PgPool, Row};
 
 use super::library::{AlbumWriteMeta, TrackTagMeta};
 use crate::audio::tags::{AudioTag, derive_sort_name};
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::helper::sha256_hex;
 
@@ -30,6 +31,43 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
         let mut info = map_track_row(row);
         info.artists = get_track_artists(pool, &info.id).await?;
         Ok(Some(info))
+    } else {
+        Ok(None)
+    }
+}
+
+pub async fn lookup_track_with_rules(
+    pool: &PgPool,
+    track_id: &str,
+) -> Result<Option<(TrackInfo, SourceRules)>> {
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT STRING_AGG(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = $1"#,
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row {
+        let source_type: String = row.get("source_type");
+        let rules_json: String = row.get("source_rules");
+        let mut info = map_track_row(row);
+        info.artists = get_track_artists(pool, &info.id).await?;
+        Ok(Some((
+            info,
+            SourceRules::parse_for(&source_type, &rules_json),
+        )))
     } else {
         Ok(None)
     }
@@ -1259,17 +1297,22 @@ pub async fn set_track_file_path(pool: &PgPool, track_id: &str, new_file_path: &
     Ok(())
 }
 
-pub async fn update_file_hash_by_path(
+pub async fn update_file_hash_by_track_path(
     pool: &PgPool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> Result<()> {
-    sqlx::query("UPDATE tracks SET file_hash = $1, updated_at = NOW() WHERE file_path = $2")
-        .bind(file_hash)
-        .bind(file_path)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE tracks SET file_hash = $1, updated_at = NOW() WHERE id = $2 AND file_path = $3",
+    )
+    .bind(file_hash)
+    .bind(track_id)
+    .bind(file_path)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
 }
 
 /// Apply a full tag-editor edit to an existing library track row.
@@ -1282,9 +1325,10 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &PgPool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &AudioTag,
     clear_cover: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
 
     // Track artists: the primary/combined entry carries the recording artist
@@ -1324,7 +1368,7 @@ pub async fn update_track_tags_from_audio_tag(
 
     // Set the editable track columns directly. Numeric fields use a `0`
     // sentinel for "absent", so keep the existing value in that case.
-    sqlx::query(
+    let updated = sqlx::query(
         r#"UPDATE tracks SET title = $1, album_id = $2, artist_id = $3,
            disc_num = COALESCE($4, disc_num),
            track_num = COALESCE($5, track_num),
@@ -1337,7 +1381,7 @@ pub async fn update_track_tags_from_audio_tag(
            lyrics = $12,
            cover = CASE WHEN $15 THEN $13 ELSE COALESCE($13, tracks.cover) END,
            updated_at = NOW()
-           WHERE id = $14"#,
+           WHERE id = $14 AND file_path = $16"#,
     )
     .bind(&tag.title)
     .bind(&album_id)
@@ -1354,8 +1398,14 @@ pub async fn update_track_tags_from_audio_tag(
     .bind(tag.cover.as_deref())
     .bind(track_id)
     .bind(clear_cover)
+    .bind(expected_file_path)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
 
     // Rebuild track-artist links
     sqlx::query("DELETE FROM track_artists WHERE track_id = $1")
@@ -1403,7 +1453,7 @@ pub async fn update_track_tags_from_audio_tag(
     }
 
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Update the library row for `file_path` with an edited tag set. Returns
@@ -1421,10 +1471,7 @@ pub async fn sync_track_tags_by_file_path(
             .fetch_optional(pool)
             .await?;
     match track_id {
-        Some(id) => {
-            update_track_tags_from_audio_tag(pool, &id, tag, clear_cover).await?;
-            Ok(true)
-        }
+        Some(id) => update_track_tags_from_audio_tag(pool, &id, file_path, tag, clear_cover).await,
         None => Ok(false),
     }
 }

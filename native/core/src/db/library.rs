@@ -2,6 +2,7 @@ use std::sync::Weak;
 
 use crate::app_context::AppContext;
 use crate::db::database::DatabasePool;
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::master_key::KeyBytes;
 
@@ -52,6 +53,22 @@ pub async fn lookup_track(
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::lookup_track(p, track_id).await,
         DatabasePool::Postgres(p) => super::library_pg::lookup_track(p, track_id).await,
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library.lookup_track_with_rules",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "lookup_track_with_rules"),
+    err
+)]
+pub async fn lookup_track_with_rules(
+    pool: &DatabasePool,
+    track_id: &str,
+) -> anyhow::Result<Option<(TrackInfo, SourceRules)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => super::library_sq::lookup_track_with_rules(p, track_id).await,
+        DatabasePool::Postgres(p) => super::library_pg::lookup_track_with_rules(p, track_id).await,
     }
 }
 
@@ -658,19 +675,22 @@ pub async fn set_track_file_path(
 }
 
 /// Refresh a track's stored SHA-256 after its on-disk bytes changed (e.g. a
-/// tag write reused the file without a rescan). Matches on `file_path` because
-/// the tag-edit flows only know the path, not the track id.
-pub async fn update_file_hash_by_path(
+/// tag write reused the file without a rescan). Matches both id and path so a
+/// replacement row cannot inherit the old write's hash.
+pub async fn update_file_hash_by_track_path(
     pool: &DatabasePool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_sq::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_pg::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
     }
 }
@@ -679,15 +699,30 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &DatabasePool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &crate::audio::tags::AudioTag,
     clear_cover: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_sq::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_pg::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
     }
 }

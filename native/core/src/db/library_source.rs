@@ -39,6 +39,25 @@ pub async fn resolve_tag_write_target(
     requested_path: &Path,
     master_key: &KeyBytes,
 ) -> Result<ResolvedTagWriteTarget> {
+    resolve_tag_write_target_inner(pool, requested_path, master_key, None).await
+}
+
+pub async fn resolve_tag_write_target_for(
+    pool: &DatabasePool,
+    requested_path: &Path,
+    master_key: &KeyBytes,
+    user_id: &str,
+    role: &str,
+) -> Result<ResolvedTagWriteTarget> {
+    resolve_tag_write_target_inner(pool, requested_path, master_key, Some((user_id, role))).await
+}
+
+async fn resolve_tag_write_target_inner(
+    pool: &DatabasePool,
+    requested_path: &Path,
+    master_key: &KeyBytes,
+    viewer: Option<(&str, &str)>,
+) -> Result<ResolvedTagWriteTarget> {
     let canonical_path = std::fs::canonicalize(requested_path).map_err(|e| {
         anyhow::anyhow!(
             "failed to resolve tag write path '{}': {e}",
@@ -83,6 +102,11 @@ pub async fn resolve_tag_write_target(
 
     let mut matched_source: Option<LibrarySourceInfo> = None;
     for source in list_all_sources(pool, master_key).await? {
+        if let Some((user_id, role)) = viewer
+            && !can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+        {
+            continue;
+        }
         let Some(root) = source_local_root(&source) else {
             continue;
         };
@@ -715,6 +739,7 @@ mod tests {
         assert!(updated.rules.scrobble);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_tag_write_target_checks_canonical_identity_and_read_only_root() {
         let (_dir, pool) = sqlite_test_pool().await;
@@ -783,6 +808,52 @@ mod tests {
             .expect("resolve standalone");
         assert!(target.track_id.is_none());
         assert!(target.source.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_write_target_for_ignores_inaccessible_read_only_root() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let file = root.join("track.flac");
+        std::fs::write(&file, b"audio").expect("write track");
+
+        add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Other user's read-only",
+            "local",
+            "role:admin",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add read-only source");
+        add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "My writable source",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add writable source");
+
+        let target = resolve_tag_write_target_for(&pool, &file, &mk, "owner-2", "user")
+            .await
+            .expect("resolve");
+        let source = target.source.expect("source");
+        assert_eq!(source.owner_id, "owner-2");
+        assert!(!source.rules.read_only);
     }
 
     #[test]
