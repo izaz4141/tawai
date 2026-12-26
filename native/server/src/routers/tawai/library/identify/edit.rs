@@ -201,18 +201,21 @@ pub async fn handle_write_file_tags(
         audio::tags::TagWritePolicy::replace(body.clear_cover),
     ) {
         Ok(()) => {
-            // Mirror the edit to the remote tawai source (best-effort).
-            if let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
-                db.pool(),
-                &sync_path,
-                &tag,
-                body.clear_cover,
-                state.context.client(),
-                &mk,
-            )
-            .await
+            // Mirror the edit to the authorized remote tawai source (best-effort).
+            if let (Some(source), Some(track_id)) =
+                (target.source.as_ref(), target.track_id.as_deref())
             {
-                tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
+                if let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
+                    source,
+                    track_id,
+                    &tag,
+                    body.clear_cover,
+                    state.context.client(),
+                )
+                .await
+                {
+                    tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
+                }
             }
             // Reflect the edit in this library's row so it does not wait for a
             // rescan. Best-effort: the write already succeeded.

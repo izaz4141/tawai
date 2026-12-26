@@ -282,8 +282,27 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
-        let snapshot = match library::lookup_track_with_rules(db.pool(), &msg.track_id).await {
-            Ok(snapshot) => snapshot,
+        let (track, rules, history_id) = match library::lookup_track_with_rules_and_record_playback(
+            db.pool(),
+            &msg.user_id,
+            &msg.track_id,
+            &msg.source,
+        )
+        .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                logger::error(&format!(
+                    "load playback track failed: track {} not found",
+                    msg.track_id
+                ));
+                ReportPlaybackResponse {
+                    id: msg.id,
+                    success: false,
+                }
+                .send_signal_to_dart();
+                continue;
+            }
             Err(e) => {
                 logger::error(&format!("load playback track failed: {}", e));
                 ReportPlaybackResponse {
@@ -294,60 +313,33 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
                 continue;
             }
         };
-        let rules = match &snapshot {
-            Some((_, rules)) => *rules,
-            None => tawai_core::libsources::rule::SourceRules::defaults_for(&msg.source),
-        };
-
-        let history_id = if rules.record_history {
-            match history::record_playback(db.pool(), &msg.user_id, &msg.track_id, &msg.source)
-                .await
-            {
-                Ok(hid) => Some(hid),
-                Err(e) => {
-                    logger::error(&format!("record playback failed: {}", e));
-                    ReportPlaybackResponse {
-                        id: msg.id,
-                        success: false,
-                    }
-                    .send_signal_to_dart();
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
 
         if rules.scrobble
             && let Some(mk) = master_key_or_log(&context)
         {
             let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;
             if let Some(lb_token) = token {
-                if let Some((track, _)) = snapshot {
-                    let client = context.client().clone();
-                    let pool_clone = match db.pool() {
-                        DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
-                        DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
-                    };
-                    spawn(async move {
-                        match tawai_core::discovery::listenbrainz::scrobble(
-                            &client, &lb_token, &track,
-                        )
+                let client = context.client().clone();
+                let pool_clone = match db.pool() {
+                    DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
+                    DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
+                };
+                spawn(async move {
+                    match tawai_core::discovery::listenbrainz::scrobble(&client, &lb_token, &track)
                         .await
-                        {
-                            Ok(()) => {
-                                if let Some(hid) = history_id
-                                    && let Err(e) = history::mark_scrobbled(&pool_clone, &hid).await
-                                {
-                                    logger::error(&format!("mark scrobbled failed: {}", e));
-                                }
-                            }
-                            Err(e) => {
-                                logger::error(&format!("scrobble failed: {}", e));
+                    {
+                        Ok(()) => {
+                            if let Some(hid) = history_id
+                                && let Err(e) = history::mark_scrobbled(&pool_clone, &hid).await
+                            {
+                                logger::error(&format!("mark scrobbled failed: {}", e));
                             }
                         }
-                    });
-                }
+                        Err(e) => {
+                            logger::error(&format!("scrobble failed: {}", e));
+                        }
+                    }
+                });
             }
         }
 

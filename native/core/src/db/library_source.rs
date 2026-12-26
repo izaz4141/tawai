@@ -101,12 +101,8 @@ async fn resolve_tag_write_target_inner(
     }
 
     let mut matched_source: Option<LibrarySourceInfo> = None;
+    let mut fallback_source: Option<LibrarySourceInfo> = None;
     for source in list_all_sources(pool, master_key).await? {
-        if let Some((user_id, role)) = viewer
-            && !can_access_source(&source.owner_id, user_id, role, &source.access_rule)
-        {
-            continue;
-        }
         let Some(root) = source_local_root(&source) else {
             continue;
         };
@@ -114,6 +110,14 @@ async fn resolve_tag_write_target_inner(
             continue;
         };
         if !canonical_path.starts_with(&root_canonical) {
+            continue;
+        }
+        if let Some((user_id, role)) = viewer
+            && !can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+        {
+            if fallback_source.is_none() {
+                fallback_source = Some(source);
+            }
             continue;
         }
         if source.rules.read_only {
@@ -124,6 +128,7 @@ async fn resolve_tag_write_target_inner(
             matched_source = Some(source);
         }
     }
+    let matched_source = matched_source.or(fallback_source);
 
     Ok(ResolvedTagWriteTarget {
         canonical_path,
@@ -854,6 +859,46 @@ mod tests {
         let source = target.source.expect("source");
         assert_eq!(source.owner_id, "owner-2");
         assert!(!source.rules.read_only);
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_write_target_for_keeps_inaccessible_policy_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let file = root.join("track.flac");
+        std::fs::write(&file, b"audio").expect("write track");
+
+        add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Private read-only",
+            "local",
+            "role:admin",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add read-only source");
+
+        let target = resolve_tag_write_target_for(&pool, &file, &mk, "owner-2", "user")
+            .await
+            .expect("resolve");
+        let source = target.source.expect("matching source policy");
+        assert_eq!(source.owner_id, "owner-1");
+        assert!(source.rules.read_only);
+        assert!(!can_access_source(
+            &source.owner_id,
+            "owner-2",
+            "user",
+            &source.access_rule
+        ));
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub async fn handle_delete_track(context: Arc<AppContext>) {
             &client,
             &msg.user_id,
             &msg.track_id,
+            None,
             &mk,
             Arc::downgrade(&context),
         )

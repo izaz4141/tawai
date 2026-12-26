@@ -1,28 +1,8 @@
 use anyhow::Result;
 use sqlx::{PgPool, Row};
-use uuid::Uuid;
 
 use crate::signals::playback::PlaybackRecord;
 use nadeko_core::master_key::KeyBytes;
-
-pub async fn record_playback(
-    pool: &PgPool,
-    user_id: &str,
-    track_id: &str,
-    source: &str,
-) -> Result<String> {
-    let id = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO playback_history (id, user_id, track_id, source) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(&id)
-    .bind(user_id)
-    .bind(track_id)
-    .bind(source)
-    .execute(pool)
-    .await?;
-    Ok(id)
-}
 
 pub async fn get_recent_history(
     pool: &PgPool,

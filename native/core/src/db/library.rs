@@ -73,6 +73,37 @@ pub async fn lookup_track_with_rules(
 }
 
 #[tracing::instrument(
+    name = "db.library.lookup_track_with_rules_and_record_playback",
+    skip_all,
+    fields(
+        db.system = pool.kind(),
+        db.operation.name = "lookup_track_with_rules_and_record_playback"
+    ),
+    err
+)]
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &DatabasePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> anyhow::Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
+    }
+}
+
+#[tracing::instrument(
     name = "db.library.lookup_track_by_file_path",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "lookup_track_by_file_path"),
@@ -788,12 +819,22 @@ pub async fn delete_track(
     client: &reqwest::Client,
     user_id: &str,
     track_id: &str,
+    expected_source_id: Option<&str>,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> anyhow::Result<()> {
     let source = super::library_source::get_source_info_by_track_id(pool, track_id, master_key)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Track {} not found or has no source", track_id))?;
+    if let Some(expected_source_id) = expected_source_id
+        && source.id != expected_source_id
+    {
+        anyhow::bail!(
+            "Track {} not found in source {}",
+            track_id,
+            expected_source_id
+        );
+    }
 
     let role = super::account::get_user_role(pool, user_id)
         .await?

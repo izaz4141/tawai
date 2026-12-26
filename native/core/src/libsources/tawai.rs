@@ -11,7 +11,7 @@ use crate::app_context::AppContext;
 use crate::audio::scan::{LogSender, stream_log};
 use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
-use crate::db::{library, library_source};
+use crate::db::library;
 use crate::libsources::{EnumeratedTrack, ParsedTrack, ScanDiff, local};
 use crate::signals::discovery::{JellyfinLibraryInfo, ServerTestResult};
 use crate::signals::library::{
@@ -1146,10 +1146,15 @@ impl TawaiParser {
             let conn = pick_remote(urls, &self.client)
                 .await
                 .context("remote tawai unreachable")?;
+            let source_id = conn
+                .source_id
+                .as_deref()
+                .context("tawai remote delete requires source_id in remote URL")?;
             let delete_url = format!("{}/api/tawai/library/tracks/{}", conn.http_base, track_id);
             let resp = self
                 .client
                 .delete(&delete_url)
+                .query(&[("source_id", source_id)])
                 .header("X-API-Key", &conn.api_key)
                 .send()
                 .await
@@ -1178,29 +1183,18 @@ impl TawaiParser {
 }
 
 /// Forward a local tag write to the remote source so the remote copy stays in
-/// sync; no-op for non-tawai files. The backing remote track is resolved from
-/// the local track row's federated id.
+/// sync. The caller supplies the authorized Tawai source and catalog track id.
 pub async fn mirror_tag_write(
-    pool: &DatabasePool,
-    local_path: &str,
+    source: &LibrarySourceInfo,
+    track_id: &str,
     tag: &AudioTag,
     clear_cover: bool,
     client: &reqwest::Client,
-    master_key: &KeyBytes,
 ) -> Result<()> {
-    let sources = library_source::list_all_sources(pool, master_key).await?;
-    let source = match sources.iter().find(|s| {
-        s.source_type == "tawai"
-            && local_root(&s.urls)
-                .map(|root| Path::new(local_path).starts_with(root))
-                .unwrap_or(false)
-    }) {
-        Some(s) => s,
-        None => return Ok(()),
-    };
-
-    let (conn, rt) =
-        resolve_remote_track(Some(pool), client, &source.urls, None, Some(local_path)).await?;
+    if source.source_type != "tawai" {
+        return Ok(());
+    }
+    let (conn, rt) = resolve_remote_track(None, client, &source.urls, Some(track_id), None).await?;
     let body = serde_json::json!({
         "path": rt.file_path,
         "title": tag.title,

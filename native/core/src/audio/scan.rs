@@ -635,6 +635,19 @@ pub async fn run_scan(
                         continue;
                     }
                 };
+            if current_source.owner_id != source.owner_id
+                || current_source.created_at != source.created_at
+            {
+                stream_log(
+                    &log_tx,
+                    "WARN",
+                    format!(
+                        "Source '{}' was replaced during scan — skipping remaining files",
+                        source.name
+                    ),
+                );
+                break;
+            }
             let source_urls = &current_source.urls;
             let url = match resolver
                 .resolve(source_urls, Some(&client), Some(file_path.as_str()))
@@ -816,6 +829,19 @@ pub async fn run_scan(
                             continue;
                         }
                     };
+                    if latest_source.owner_id != source.owner_id
+                        || latest_source.created_at != source.created_at
+                    {
+                        stream_log(
+                            &log_tx,
+                            "WARN",
+                            format!(
+                                "Skipping duplicate cleanup for replaced source '{}': {}",
+                                source.name, file_path
+                            ),
+                        );
+                        continue;
+                    }
                     if latest_source.rules.read_only {
                         stream_log(
                             &log_tx,

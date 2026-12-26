@@ -73,6 +73,71 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
     }
 }
 
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = ?"#,
+    )
+    .bind(track_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let source_type: String = row.get("source_type");
+    let rules_json: String = row.get("source_rules");
+    let mut info = map_track_row(row);
+    let artist_rows = sqlx::query(
+        r#"SELECT ar.id, ar.name, ar.sort_name, ar.mbid, ar.thumbnail_url,
+                  0 AS album_count,
+                  0 AS track_count
+           FROM track_artists ta
+           JOIN artists ar ON ta.artist_id = ar.id
+           WHERE ta.track_id = ?
+           ORDER BY ta.artist_id"#,
+    )
+    .bind(&info.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    info.artists = artist_rows.into_iter().map(map_artist_row).collect();
+    let rules = SourceRules::parse_for(&source_type, &rules_json);
+    let history_id = if rules.record_history {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO playback_history (id, user_id, track_id, source) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(track_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+        Some(id)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Some((info, rules, history_id)))
+}
+
 pub async fn lookup_track_by_file_path(
     pool: &SqlitePool,
     file_path: &str,
@@ -1745,5 +1810,98 @@ mod tests {
                 .expect("missing lookup")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn playback_policy_binds_to_current_track_instance() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":false}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("disable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete old track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(!rules.record_history);
+        assert!(history_id.is_none());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 0);
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":true}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("enable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete opted-out track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_rejects_mismatched_expected_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            Some("other-source"),
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("mismatched source must fail");
+        assert!(err.to_string().contains("not found in source"));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
     }
 }

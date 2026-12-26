@@ -1,13 +1,19 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
+use serde::Deserialize;
 use tawai_core::db::library;
 
 use crate::utils::server::SharedState;
+
+#[derive(Deserialize)]
+pub struct DeleteTrackQuery {
+    source_id: Option<String>,
+}
 
 #[utoipa::path(
     delete,
@@ -28,6 +34,7 @@ pub async fn handle_delete_track(
     State(state): State<SharedState>,
     Extension(user_id): Extension<String>,
     Path(id): Path<String>,
+    Query(query): Query<DeleteTrackQuery>,
 ) -> impl IntoResponse {
     let db = state.context.db().await;
     let client = state.context.client().clone();
@@ -40,6 +47,7 @@ pub async fn handle_delete_track(
         &client,
         &user_id,
         &id,
+        query.source_id.as_deref(),
         &mk,
         Arc::downgrade(&state.context),
     )
