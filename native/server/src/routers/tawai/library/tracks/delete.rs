@@ -27,6 +27,7 @@ pub struct DeleteTrackQuery {
         (status = 200, description = "Track deleted"),
         (status = 403, description = "Forbidden: user cannot access the track's source"),
         (status = 404, description = "Track not found"),
+        (status = 409, description = "Track no longer belongs to the expected source"),
         (status = 500, description = "Deletion failed")
     )
 )]
@@ -56,15 +57,27 @@ pub async fn handle_delete_track(
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => {
             tawai_core::utils::logger::error(&format!("delete track failed: {}", e));
-            let message = e.to_string();
-            let status = if message.contains("not found") || message.contains("has no source") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("does not have access") || message.contains("read-only") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+            let (status, code) = match e.downcast_ref::<library::DeleteTrackError>() {
+                Some(library::DeleteTrackError::NotFound(_)) => {
+                    (StatusCode::NOT_FOUND, "track_not_found")
+                }
+                Some(library::DeleteTrackError::Forbidden(_)) => {
+                    (StatusCode::FORBIDDEN, "forbidden")
+                }
+                Some(library::DeleteTrackError::ReadOnly(_)) => {
+                    (StatusCode::FORBIDDEN, "read_only")
+                }
+                Some(library::DeleteTrackError::SourceConflict(_)) => {
+                    (StatusCode::CONFLICT, "source_mismatch")
+                }
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             };
-            (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+            let message = e.to_string();
+            (
+                status,
+                axum::Json(serde_json::json!({"error": message, "code": code})),
+            )
+                .into_response()
         }
     }
 }

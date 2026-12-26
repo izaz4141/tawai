@@ -382,6 +382,8 @@ impl SourceParser {
         &self,
         pool: &DatabasePool,
         file_path: &str,
+        track_id: Option<&str>,
+        source_id: Option<&str>,
         url: &str,
         urls: &[String],
         mirror_remote: bool,
@@ -391,8 +393,13 @@ impl SourceParser {
         let result = match self {
             SourceParser::Local => local::delete_file(file_path),
             SourceParser::Jellyfin(p) => p.delete(file_path, url, mirror_remote).await,
-            SourceParser::Tawai(p) => p.delete(pool, file_path, url, urls, mirror_remote).await,
-            SourceParser::Recommendation(_) => recommendation::delete(pool, file_path).await,
+            SourceParser::Tawai(p) => {
+                p.delete(pool, track_id, file_path, url, urls, mirror_remote)
+                    .await
+            }
+            SourceParser::Recommendation(_) => {
+                recommendation::delete(pool, track_id, source_id, file_path).await
+            }
         };
         if outbound {
             metrics::record_outbound(self.kind(), result.is_ok());

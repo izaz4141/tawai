@@ -2,7 +2,7 @@ use anyhow::Result;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::db::library_source::UpdateSourceOutcome;
+use crate::db::library_source::{TrackDeleteTarget, UpdateSourceOutcome};
 use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
@@ -281,6 +281,51 @@ pub async fn get_source_info_by_track_id(
                 rules,
                 created_at,
                 updated_at,
+            }
+        },
+    ))
+}
+
+pub async fn get_track_delete_target(
+    pool: &SqlitePool,
+    track_id: &str,
+    master_key: &KeyBytes,
+) -> Result<Option<TrackDeleteTarget>> {
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String, String, Option<String>, String, String, String)>(
+        "SELECT t.file_path, ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, ls.last_sync_at, ls.created_at, ls.updated_at, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(
+            file_path,
+            id,
+            source_type,
+            urls_json,
+            name,
+            owner_id,
+            access_rule,
+            last_sync_at,
+            created_at,
+            updated_at,
+            rules_json,
+        )| {
+            let rules = SourceRules::parse_for(&source_type, &rules_json);
+            TrackDeleteTarget {
+                file_path,
+                source: LibrarySourceInfo {
+                    id,
+                    source_type,
+                    urls: decrypt_urls(parse_urls(&urls_json), master_key),
+                    name,
+                    last_sync_at,
+                    owner_id,
+                    access_rule,
+                    rules,
+                    created_at,
+                    updated_at,
+                },
             }
         },
     ))

@@ -14,6 +14,11 @@ pub struct ResolvedTagWriteTarget {
     pub source: Option<LibrarySourceInfo>,
 }
 
+pub struct TrackDeleteTarget {
+    pub source: LibrarySourceInfo,
+    pub file_path: String,
+}
+
 fn local_path_from_url(url: &str) -> Option<PathBuf> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.contains("://") {
@@ -394,6 +399,27 @@ pub async fn get_source_info_by_track_id(
         }
         DatabasePool::Postgres(p) => {
             super::library_source_pg::get_source_info_by_track_id(p, track_id, master_key).await
+        }
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library_source.get_track_delete_target",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_track_delete_target"),
+    err
+)]
+pub async fn get_track_delete_target(
+    pool: &DatabasePool,
+    track_id: &str,
+    master_key: &KeyBytes,
+) -> Result<Option<TrackDeleteTarget>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_source_sq::get_track_delete_target(p, track_id, master_key).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_source_pg::get_track_delete_target(p, track_id, master_key).await
         }
     }
 }

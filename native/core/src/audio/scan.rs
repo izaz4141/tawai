@@ -857,7 +857,15 @@ pub async fn run_scan(
                     // `mirror_remote = false`: scan-time cleanup must never propagate
                     // the delete back to a remote server's shared copy.
                     match parser
-                        .delete(pool, file_path, &url, &latest_source.urls, false)
+                        .delete(
+                            pool,
+                            file_path,
+                            None,
+                            None,
+                            &url,
+                            &latest_source.urls,
+                            false,
+                        )
                         .await
                     {
                         Ok(()) => {

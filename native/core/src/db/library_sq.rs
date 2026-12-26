@@ -852,6 +852,19 @@ pub async fn delete_track_by_id(pool: &SqlitePool, track_id: &str) -> Result<()>
     Ok(())
 }
 
+pub async fn delete_track_by_id_in_source(
+    pool: &SqlitePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM tracks WHERE id = ? AND source_id = ?")
+        .bind(track_id)
+        .bind(source_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_all_library(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
 
@@ -1897,11 +1910,86 @@ mod tests {
         )
         .await
         .expect_err("mismatched source must fail");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::SourceConflict(_))
+        ));
         assert!(err.to_string().contains("not found in source"));
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
             .fetch_one(&pool)
             .await
             .expect("track count");
         assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_reports_read_only_source_as_read_only() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query("UPDATE library_sources SET name = 'not found source' WHERE id = 'src-1'")
+            .execute(&pool)
+            .await
+            .expect("rename source");
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            None,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("read-only source must fail");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::ReadOnly(_))
+        ));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_in_source_preserves_replacement_at_same_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-2', 'local', '[\"/music\"]', 'Replacement', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-2', 'Replacement', 'al-1', 'ar-1', '/music/tone.flac', 'src-2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement track");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        crate::db::library::delete_track_by_id_in_source(&db_pool, "track-1", "src-1")
+            .await
+            .expect("delete original track");
+        let original: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("original count");
+        let replacement: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-2'")
+                .fetch_one(&pool)
+                .await
+                .expect("replacement count");
+        assert_eq!(original, 0);
+        assert_eq!(replacement, 1);
     }
 }

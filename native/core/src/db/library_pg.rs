@@ -858,6 +858,19 @@ pub async fn delete_track_by_id(pool: &PgPool, track_id: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn delete_track_by_id_in_source(
+    pool: &PgPool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM tracks WHERE id = $1 AND source_id = $2")
+        .bind(track_id)
+        .bind(source_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_all_library(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await?;
 

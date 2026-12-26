@@ -18,6 +18,7 @@ use tawai_core::audio::probe::{probe_file, probe_url};
 use tawai_core::db::{database::DatabasePool, history, library};
 use tawai_core::dclient::iprev;
 use tawai_core::discovery::listenbrainz;
+use tawai_core::libsources::rule::report_allows_scrobble;
 use tawai_core::utils::playback::resolve_playable_track;
 
 fn is_url(value: &str) -> bool {
@@ -314,7 +315,7 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
             }
         };
 
-        if rules.scrobble
+        if report_allows_scrobble(&rules, &msg.source)
             && let Some(mk) = master_key_or_log(&context)
         {
             let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;

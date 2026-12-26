@@ -1133,16 +1133,15 @@ impl TawaiParser {
     /// is set.
     pub async fn delete(
         &self,
-        pool: &DatabasePool,
+        _pool: &DatabasePool,
+        track_id: Option<&str>,
         file_path: &str,
         _url: &str,
         urls: &[String],
         mirror_remote: bool,
     ) -> Result<()> {
         if mirror_remote {
-            let track_id = library::track_id_by_file_path(pool, file_path)
-                .await?
-                .context("no track row for local backup path")?;
+            let track_id = track_id.context("tawai remote delete requires track id")?;
             let conn = pick_remote(urls, &self.client)
                 .await
                 .context("remote tawai unreachable")?;
@@ -1161,15 +1160,26 @@ impl TawaiParser {
                 .map_err(|e| {
                     anyhow::anyhow!("tawai remote delete request failed for {}: {}", track_id, e)
                 })?;
-            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-                let status = resp.status();
+            let status = resp.status();
+            if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
-                anyhow::bail!(
-                    "tawai remote delete failed for {}: {} {}",
-                    track_id,
-                    status,
-                    text
-                );
+                let already_absent = status == reqwest::StatusCode::NOT_FOUND
+                    && serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|body| {
+                            body.get("code")
+                                .and_then(|code| code.as_str())
+                                .map(|code| code == "track_not_found")
+                        })
+                        .unwrap_or(false);
+                if !already_absent {
+                    anyhow::bail!(
+                        "tawai remote delete failed for {}: {} {}",
+                        track_id,
+                        status,
+                        text
+                    );
+                }
             }
             invalidate_remote_track_caches(&conn);
         }

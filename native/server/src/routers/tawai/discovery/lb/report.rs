@@ -4,6 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use tawai_core::db::{account, database::DatabasePool, history, library};
+use tawai_core::libsources::rule::report_allows_scrobble;
 use tawai_core::signals::playback::{ReportPlaybackRequest, ReportPlaybackResponse};
 
 use crate::utils::server::SharedState;
@@ -80,7 +81,7 @@ pub async fn handle_report_playback(
         }
     };
 
-    if rules.scrobble {
+    if report_allows_scrobble(&rules, &payload.source) {
         let mk = match state.master_key() {
             Ok(key) => key,
             Err(status) => return status.into_response(),

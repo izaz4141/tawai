@@ -110,6 +110,10 @@ impl SourceRules {
     }
 }
 
+pub fn report_allows_scrobble(rules: &SourceRules, reported_source: &str) -> bool {
+    rules.scrobble && reported_source != "jellyfin"
+}
+
 pub fn source_is_editable(source_type: &str, rules: &SourceRules) -> bool {
     rules.is_editable(source_type)
 }
@@ -181,5 +185,18 @@ mod tests {
 
         let rules = SourceRules::defaults_for("jellyfin");
         assert!(!rules.is_editable("jellyfin"));
+    }
+
+    #[test]
+    fn reported_jellyfin_source_suppresses_scrobble() {
+        let local = SourceRules::defaults_for("local");
+        assert!(report_allows_scrobble(&local, "Local"));
+        assert!(!report_allows_scrobble(&local, "jellyfin"));
+
+        let jellyfin = SourceRules::defaults_for("jellyfin");
+        assert!(!report_allows_scrobble(&jellyfin, "Jellyfin"));
+
+        let enabled = SourceRules::parse_for("local", r#"{"scrobble":false}"#);
+        assert!(!report_allows_scrobble(&enabled, "Local"));
     }
 }
