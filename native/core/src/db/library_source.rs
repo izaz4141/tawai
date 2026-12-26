@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Result;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::db::database::DatabasePool;
 use crate::libsources::rule::{SourceRules, SourceRulesPatch};
@@ -17,6 +20,92 @@ pub struct ResolvedTagWriteTarget {
 pub struct TrackDeleteTarget {
     pub source: LibrarySourceInfo,
     pub file_path: String,
+}
+
+static SOURCE_MUTATION_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn source_mutation_lock(source_id: &str) -> Arc<Mutex<()>> {
+    let mut locks = SOURCE_MUTATION_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(source_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(source_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+pub async fn lock_source_mutation(source_id: &str) -> OwnedMutexGuard<()> {
+    source_mutation_lock(source_id).lock_owned().await
+}
+
+#[derive(Debug)]
+pub enum SourceMutationError {
+    NotFound(String),
+    ReadOnly(String),
+    Replaced(String),
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for SourceMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message) | Self::ReadOnly(message) | Self::Replaced(message) => {
+                write!(f, "{message}")
+            }
+            Self::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceMutationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Db(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+pub struct SourceMutationGuard {
+    _guard: OwnedMutexGuard<()>,
+}
+
+/// Serialize a source mutation against `update_source`/`remove_source`, then
+/// verify the source still exists with the expected identity and is writable.
+pub async fn guard_source_mutation(
+    pool: &DatabasePool,
+    expected: &LibrarySourceInfo,
+    master_key: &KeyBytes,
+) -> std::result::Result<SourceMutationGuard, SourceMutationError> {
+    let guard = lock_source_mutation(&expected.id).await;
+    let current = get_source_by_id(pool, &expected.id, master_key)
+        .await
+        .map_err(SourceMutationError::Db)?
+        .ok_or_else(|| {
+            SourceMutationError::NotFound(format!(
+                "library source '{}' no longer exists",
+                expected.id
+            ))
+        })?;
+    if current.source_type != expected.source_type
+        || current.owner_id != expected.owner_id
+        || current.created_at != expected.created_at
+    {
+        return Err(SourceMutationError::Replaced(format!(
+            "library source '{}' was replaced",
+            expected.id
+        )));
+    }
+    if current.rules.read_only {
+        return Err(SourceMutationError::ReadOnly(format!(
+            "Library source '{}' is read-only",
+            current.name
+        )));
+    }
+    Ok(SourceMutationGuard { _guard: guard })
 }
 
 fn local_path_from_url(url: &str) -> Option<PathBuf> {
@@ -237,6 +326,10 @@ pub async fn add_source(
     master_key: &KeyBytes,
 ) -> std::result::Result<String, AddSourceError> {
     let id = federated_source_id(source_type, urls);
+    let _guard = match id.as_deref() {
+        Some(id) => Some(lock_source_mutation(id).await),
+        None => None,
+    };
     match pool {
         DatabasePool::Sqlite(p) => {
             super::library_source_sq::add_source(
@@ -276,6 +369,7 @@ pub async fn add_source(
     err
 )]
 pub async fn remove_source(pool: &DatabasePool, source_id: &str) -> Result<bool> {
+    let _guard = lock_source_mutation(source_id).await;
     match pool {
         DatabasePool::Sqlite(p) => super::library_source_sq::remove_source(p, source_id).await,
         DatabasePool::Postgres(p) => super::library_source_pg::remove_source(p, source_id).await,
@@ -551,6 +645,7 @@ pub async fn update_source(
     access_rule: Option<&str>,
     rules: &SourceRulesPatch,
 ) -> Result<UpdateSourceOutcome> {
+    let _guard = lock_source_mutation(source_id).await;
     match pool {
         DatabasePool::Sqlite(p) => {
             super::library_source_sq::update_source(
@@ -961,5 +1056,162 @@ mod tests {
         assert!(can_access_source("owner-1", "user-2", "user", rule));
         assert!(can_access_source("owner-1", "owner-1", "user", rule));
         assert!(!can_access_source("owner-1", "user-3", "user", rule));
+    }
+
+    #[tokio::test]
+    async fn guard_source_mutation_refuses_read_only_and_removed_sources() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music-guard-test".to_string()],
+            "Guard test",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+
+        let outcome = update_source(
+            &pool,
+            &id,
+            &source.owner_id,
+            &source.created_at,
+            None,
+            None,
+            &SourceRulesPatch {
+                read_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update read_only");
+        assert_eq!(outcome, UpdateSourceOutcome::Updated);
+        assert!(matches!(
+            guard_source_mutation(&pool, &source, &mk).await,
+            Err(SourceMutationError::ReadOnly(_))
+        ));
+
+        let current = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        assert!(remove_source(&pool, &id).await.expect("remove"));
+        assert!(matches!(
+            guard_source_mutation(&pool, &current, &mk).await,
+            Err(SourceMutationError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn guard_source_mutation_rejects_replaced_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let url = "tawai://host:8080?source_id=shared&scheme=http".to_string();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            std::slice::from_ref(&url),
+            "Original",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let stale = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        assert!(remove_source(&pool, &id).await.expect("remove"));
+        add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Replacement",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("re-add source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "UPDATE library_sources SET created_at = '2099-01-01T00:00:00.000Z' WHERE id = 'shared'",
+            )
+            .execute(p)
+            .await
+            .expect("bump created_at");
+        }
+        assert!(matches!(
+            guard_source_mutation(&pool, &stale, &mk).await,
+            Err(SourceMutationError::Replaced(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn update_source_waits_for_mutation_guard() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music-serialization-test".to_string()],
+            "Serialization",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let guard = match guard_source_mutation(&pool, &source, &mk).await {
+            Ok(guard) => guard,
+            Err(e) => panic!("guard failed: {e}"),
+        };
+        let update_patch = SourceRulesPatch {
+            read_only: Some(true),
+            ..Default::default()
+        };
+        let update_fut = update_source(
+            &pool,
+            &id,
+            &source.owner_id,
+            &source.created_at,
+            None,
+            None,
+            &update_patch,
+        );
+        tokio::pin!(update_fut);
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut update_fut).await;
+        assert!(
+            blocked.is_err(),
+            "update_source must wait for mutation guard"
+        );
+        drop(guard);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), update_fut)
+            .await
+            .expect("update should finish after guard release")
+            .expect("update");
+        assert_eq!(outcome, UpdateSourceOutcome::Updated);
+        let current = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        assert!(current.rules.read_only);
     }
 }

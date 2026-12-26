@@ -635,7 +635,8 @@ pub async fn run_scan(
                         continue;
                     }
                 };
-            if current_source.owner_id != source.owner_id
+            if current_source.source_type != source.source_type
+                || current_source.owner_id != source.owner_id
                 || current_source.created_at != source.created_at
             {
                 stream_log(
@@ -671,6 +672,11 @@ pub async fn run_scan(
                     file_path,
                     entry.id.as_deref(),
                     current_source.rules.read_only,
+                    Some(&libsources::SourceScanPolicy {
+                        pool,
+                        master_key,
+                        source: &current_source,
+                    }),
                     &log_tx,
                 )
                 .await
@@ -829,7 +835,8 @@ pub async fn run_scan(
                             continue;
                         }
                     };
-                    if latest_source.owner_id != source.owner_id
+                    if latest_source.source_type != source.source_type
+                        || latest_source.owner_id != source.owner_id
                         || latest_source.created_at != source.created_at
                     {
                         stream_log(
@@ -853,6 +860,26 @@ pub async fn run_scan(
                         );
                         continue;
                     }
+                    let _mutation_guard = match library_source::guard_source_mutation(
+                        pool,
+                        &latest_source,
+                        master_key,
+                    )
+                    .await
+                    {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            stream_log(
+                                &log_tx,
+                                "WARN",
+                                format!(
+                                    "Skipping duplicate cleanup for source '{}': {}",
+                                    latest_source.name, e
+                                ),
+                            );
+                            continue;
+                        }
+                    };
                     // A surviving copy exists (or was kept this scan) — remove this file.
                     // `mirror_remote = false`: scan-time cleanup must never propagate
                     // the delete back to a remote server's shared copy.
@@ -861,7 +888,7 @@ pub async fn run_scan(
                             pool,
                             file_path,
                             None,
-                            None,
+                            Some(&latest_source.id),
                             &url,
                             &latest_source.urls,
                             false,

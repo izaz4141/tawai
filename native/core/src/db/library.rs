@@ -901,48 +901,50 @@ pub async fn delete_track(
         ))));
     }
 
+    let _mutation_guard =
+        match super::library_source::guard_source_mutation(pool, &source, master_key).await {
+            Ok(guard) => guard,
+            Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
+                return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
+            }
+            Err(e) => return Err(e.into()),
+        };
+
     if let Some(parser) =
         crate::libsources::get_parser(&source.source_type, client.clone(), context)
     {
         let mut resolver = crate::libsources::SourceUrlResolver::new();
-        match resolver
-            .resolve(&source.urls, Some(client), Some(&target.file_path))
-            .await
-        {
-            Ok(url) => {
-                parser
-                    .delete(
-                        pool,
-                        &target.file_path,
-                        Some(track_id),
-                        Some(&source.id),
-                        &url,
-                        &source.urls,
-                        source.rules.propagate_deletes,
-                    )
-                    .await?;
-            }
-            Err(e) => {
-                let mirrors_remote = source.rules.propagate_deletes
-                    && matches!(source.source_type.as_str(), "tawai" | "jellyfin");
-                if mirrors_remote {
-                    return Err(anyhow::anyhow!(
-                        "failed to resolve source URL for remote delete: {e}"
-                    ));
+        let (url, mirror_remote) = if source.source_type == "tawai" {
+            (String::new(), source.rules.propagate_deletes)
+        } else {
+            match resolver
+                .resolve(&source.urls, Some(client), Some(&target.file_path))
+                .await
+            {
+                Ok(url) => (url, source.rules.propagate_deletes),
+                Err(e) => {
+                    let mirrors_remote = source.rules.propagate_deletes
+                        && matches!(source.source_type.as_str(), "jellyfin");
+                    if mirrors_remote {
+                        return Err(anyhow::anyhow!(
+                            "failed to resolve source URL for remote delete: {e}"
+                        ));
+                    }
+                    (String::new(), false)
                 }
-                parser
-                    .delete(
-                        pool,
-                        &target.file_path,
-                        Some(track_id),
-                        Some(&source.id),
-                        "",
-                        &source.urls,
-                        false,
-                    )
-                    .await?;
             }
-        }
+        };
+        parser
+            .delete(
+                pool,
+                &target.file_path,
+                Some(track_id),
+                Some(&source.id),
+                &url,
+                &source.urls,
+                mirror_remote,
+            )
+            .await?;
     }
 
     delete_track_by_id_in_source(pool, track_id, &source.id).await?;
