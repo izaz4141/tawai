@@ -3,28 +3,6 @@ use crate::signals::playback::PlaybackRecord;
 use nadeko_core::master_key::KeyBytes;
 
 #[tracing::instrument(
-    name = "db.history.record_playback",
-    skip_all,
-    fields(db.system = pool.kind(), db.operation.name = "record_playback"),
-    err
-)]
-pub async fn record_playback(
-    pool: &DatabasePool,
-    user_id: &str,
-    track_id: &str,
-    source: &str,
-) -> anyhow::Result<String> {
-    match pool {
-        DatabasePool::Sqlite(p) => {
-            super::history_sq::record_playback(p, user_id, track_id, source).await
-        }
-        DatabasePool::Postgres(p) => {
-            super::history_pg::record_playback(p, user_id, track_id, source).await
-        }
-    }
-}
-
-#[tracing::instrument(
     name = "db.history.get_recent_history",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "get_recent_history"),

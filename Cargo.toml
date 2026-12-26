@@ -17,8 +17,8 @@ tawai-core = { path = "native/core" }
 tawai-server = { path = "native/server" }
 
 # Git dependencies
-nadeko-core = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.3" }
-nadeko-server = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.3" }
+nadeko-core = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.4" }
+nadeko-server = { git = "https://github.com/izaz4141/nadeko-rs", tag = "v0.0.4" }
 
 # External crates
 aes = "0.8.4"

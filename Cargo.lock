@@ -2685,7 +2685,7 @@ dependencies = [
 [[package]]
 name = "nadeko-core"
 version = "0.1.0"
-source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.3#9006910ecd0200f2d312f5d4a346de0b15f01019"
+source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.4#089c0b7e5ad592b502ce4f9fd8be89390e46d86f"
 dependencies = [
  "aes",
  "aes-gcm-siv",
@@ -2710,13 +2710,14 @@ dependencies = [
  "toml",
  "tracing",
  "utoipa",
+ "uuid",
  "zeroize",
 ]
 
 [[package]]
 name = "nadeko-server"
 version = "0.1.0"
-source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.3#9006910ecd0200f2d312f5d4a346de0b15f01019"
+source = "git+https://github.com/izaz4141/nadeko-rs?tag=v0.0.4#089c0b7e5ad592b502ce4f9fd8be89390e46d86f"
 dependencies = [
  "anyhow",
  "axum",
@@ -2729,17 +2730,22 @@ dependencies = [
  "jsonwebtoken",
  "nadeko-core",
  "opentelemetry-otlp",
+ "percent-encoding",
  "serde",
  "serde_json",
  "subtle",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
+ "tower-http 0.7.0",
  "tower_governor",
  "tracing",
  "tracing-subscriber",
  "utoipa",
  "uuid",
+ "walkdir",
+ "zip 7.4.0",
 ]
 
 [[package]]
@@ -5694,6 +5700,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "typed-path"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5869,7 +5881,7 @@ dependencies = [
  "serde_json",
  "url",
  "utoipa",
- "zip",
+ "zip 3.0.0",
 ]
 
 [[package]]
@@ -6678,6 +6690,20 @@ dependencies = [
  "flate2",
  "indexmap",
  "memchr",
+ "zopfli",
+]
+
+[[package]]
+name = "zip"
+version = "7.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc12baa6db2b15a140161ce53d72209dacea594230798c24774139b54ecaa980"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "typed-path",
  "zopfli",
 ]
 

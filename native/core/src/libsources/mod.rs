@@ -1,6 +1,8 @@
+pub mod access_rule;
 pub mod jellyfin;
 pub mod local;
 pub mod recommendation;
+pub mod rule;
 pub mod tawai;
 
 pub use recommendation::{ALL_RECOMMENDATION_SOURCES, ApiType, RecommendationSource};
@@ -16,6 +18,7 @@ use crate::app_context::AppContext;
 use crate::audio::scan::LogSender;
 use crate::audio::tags::AudioTag;
 use crate::db::database::DatabasePool;
+use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::config::AppConfig;
 use nadeko_core::master_key::KeyBytes;
 use nadeko_core::metrics;
@@ -29,6 +32,12 @@ pub struct ParsedTrack {
     pub sample_rate: Option<u32>,
     pub bitrate: Option<u32>,
     pub file_size: u64,
+}
+
+pub struct SourceScanPolicy<'a> {
+    pub pool: &'a DatabasePool,
+    pub master_key: &'a KeyBytes,
+    pub source: &'a LibrarySourceInfo,
 }
 
 impl Deref for ParsedTrack {
@@ -264,12 +273,13 @@ impl SourceParser {
         url: &str,
         urls: &[String],
         paths: &[String],
+        read_only: bool,
     ) -> Result<Vec<ParsedTrack>> {
         let outbound = matches!(self, SourceParser::Jellyfin(_));
         let result = match self {
-            SourceParser::Local => local::scan_paths(url, paths),
+            SourceParser::Local => local::scan_paths(url, paths, read_only),
             SourceParser::Jellyfin(p) => p.scan_paths(url, paths).await,
-            SourceParser::Tawai(p) => p.scan_paths(url, urls, paths).await,
+            SourceParser::Tawai(p) => p.scan_paths(url, urls, paths, read_only).await,
             SourceParser::Recommendation(_) => Ok(vec![]),
         };
         if outbound {
@@ -314,12 +324,34 @@ impl SourceParser {
         urls: &[String],
         file_path: &str,
         track_id: Option<&str>,
+        read_only: bool,
+        policy: Option<&SourceScanPolicy<'_>>,
         log_tx: &Option<LogSender>,
     ) -> Result<ParsedTrack> {
         match self {
-            SourceParser::Local => local::scan_file(Path::new(file_path)),
+            SourceParser::Local => match (read_only, policy) {
+                (false, Some(policy)) => {
+                    match crate::db::library_source::guard_source_mutation(
+                        policy.pool,
+                        policy.source,
+                        policy.master_key,
+                    )
+                    .await
+                    {
+                        Ok(_guard) => local::scan_file(Path::new(file_path), false),
+                        Err(crate::db::library_source::SourceMutationError::ReadOnly(_)) => {
+                            local::scan_file(Path::new(file_path), true)
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                _ => local::scan_file(Path::new(file_path), read_only),
+            },
             SourceParser::Jellyfin(p) => p.scan_file(url, file_path, log_tx).await,
-            SourceParser::Tawai(p) => p.scan_file(url, urls, file_path, track_id, log_tx).await,
+            SourceParser::Tawai(p) => {
+                p.scan_file(url, urls, file_path, track_id, read_only, policy, log_tx)
+                    .await
+            }
             SourceParser::Recommendation(_) => {
                 anyhow::bail!("recommendation sources are synced, not scanned")
             }
@@ -375,6 +407,8 @@ impl SourceParser {
         &self,
         pool: &DatabasePool,
         file_path: &str,
+        track_id: Option<&str>,
+        source_id: Option<&str>,
         url: &str,
         urls: &[String],
         mirror_remote: bool,
@@ -384,8 +418,21 @@ impl SourceParser {
         let result = match self {
             SourceParser::Local => local::delete_file(file_path),
             SourceParser::Jellyfin(p) => p.delete(file_path, url, mirror_remote).await,
-            SourceParser::Tawai(p) => p.delete(pool, file_path, url, urls, mirror_remote).await,
-            SourceParser::Recommendation(_) => recommendation::delete(pool, file_path).await,
+            SourceParser::Tawai(p) => {
+                p.delete(
+                    pool,
+                    track_id,
+                    source_id,
+                    file_path,
+                    url,
+                    urls,
+                    mirror_remote,
+                )
+                .await
+            }
+            SourceParser::Recommendation(_) => {
+                recommendation::delete(pool, track_id, source_id, file_path).await
+            }
         };
         if outbound {
             metrics::record_outbound(self.kind(), result.is_ok());

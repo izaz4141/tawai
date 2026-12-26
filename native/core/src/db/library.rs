@@ -2,6 +2,7 @@ use std::sync::Weak;
 
 use crate::app_context::AppContext;
 use crate::db::database::DatabasePool;
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::master_key::KeyBytes;
 
@@ -52,6 +53,53 @@ pub async fn lookup_track(
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::lookup_track(p, track_id).await,
         DatabasePool::Postgres(p) => super::library_pg::lookup_track(p, track_id).await,
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library.lookup_track_with_rules",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "lookup_track_with_rules"),
+    err
+)]
+pub async fn lookup_track_with_rules(
+    pool: &DatabasePool,
+    track_id: &str,
+) -> anyhow::Result<Option<(TrackInfo, SourceRules)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => super::library_sq::lookup_track_with_rules(p, track_id).await,
+        DatabasePool::Postgres(p) => super::library_pg::lookup_track_with_rules(p, track_id).await,
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library.lookup_track_with_rules_and_record_playback",
+    skip_all,
+    fields(
+        db.system = pool.kind(),
+        db.operation.name = "lookup_track_with_rules_and_record_playback"
+    ),
+    err
+)]
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &DatabasePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> anyhow::Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
     }
 }
 
@@ -315,6 +363,21 @@ pub async fn delete_track_by_id(pool: &DatabasePool, track_id: &str) -> anyhow::
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::delete_track_by_id(p, track_id).await,
         DatabasePool::Postgres(p) => super::library_pg::delete_track_by_id(p, track_id).await,
+    }
+}
+
+pub async fn delete_track_by_id_in_source(
+    pool: &DatabasePool,
+    track_id: &str,
+    source_id: &str,
+) -> anyhow::Result<()> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::delete_track_by_id_in_source(p, track_id, source_id).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::delete_track_by_id_in_source(p, track_id, source_id).await
+        }
     }
 }
 
@@ -658,19 +721,22 @@ pub async fn set_track_file_path(
 }
 
 /// Refresh a track's stored SHA-256 after its on-disk bytes changed (e.g. a
-/// tag write reused the file without a rescan). Matches on `file_path` because
-/// the tag-edit flows only know the path, not the track id.
-pub async fn update_file_hash_by_path(
+/// tag write reused the file without a rescan). Matches both id and path so a
+/// replacement row cannot inherit the old write's hash.
+pub async fn update_file_hash_by_track_path(
     pool: &DatabasePool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_sq::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_pg::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
     }
 }
@@ -679,15 +745,30 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &DatabasePool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &crate::audio::tags::AudioTag,
     clear_cover: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_sq::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_pg::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
     }
 }
@@ -736,6 +817,27 @@ pub async fn delete_tracks_by_source_id(
     }
 }
 
+#[derive(Debug)]
+pub enum DeleteTrackError {
+    NotFound(String),
+    Forbidden(String),
+    ReadOnly(String),
+    SourceConflict(String),
+}
+
+impl std::fmt::Display for DeleteTrackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message)
+            | Self::Forbidden(message)
+            | Self::ReadOnly(message)
+            | Self::SourceConflict(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for DeleteTrackError {}
+
 /// Deletes a single track after verifying the requesting user can access its
 /// source. Physical deletion happens on the source itself , then the
 /// library row (and its related rows) are removed.
@@ -753,16 +855,33 @@ pub async fn delete_track(
     client: &reqwest::Client,
     user_id: &str,
     track_id: &str,
+    expected_source_id: Option<&str>,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> anyhow::Result<()> {
-    let source = super::library_source::get_source_info_by_track_id(pool, track_id, master_key)
+    let target = super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Track {} not found or has no source", track_id))?;
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::NotFound(format!(
+                "Track {track_id} not found or has no source"
+            )))
+        })?;
+    let source = target.source;
+    if let Some(expected_source_id) = expected_source_id
+        && source.id != expected_source_id
+    {
+        return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(
+            format!("Track {track_id} not found in source {expected_source_id}"),
+        )));
+    }
 
     let role = super::account::get_user_role(pool, user_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("User {} not found", user_id))?;
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+                "User {user_id} not found"
+            )))
+        })?;
 
     if !super::library_source::can_access_source(
         &source.owner_id,
@@ -770,32 +889,65 @@ pub async fn delete_track(
         &role,
         &source.access_rule,
     ) {
-        anyhow::bail!(
-            "User {} does not have access to track {}",
-            user_id,
-            track_id
-        );
+        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+            "User {user_id} does not have access to track {track_id}"
+        ))));
     }
 
-    let track = lookup_track(pool, track_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Track {} not found", track_id))?;
+    if source.rules.read_only {
+        return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(format!(
+            "Library source '{}' is read-only",
+            source.name
+        ))));
+    }
+
+    let _mutation_guard =
+        match super::library_source::guard_source_mutation(pool, &source, master_key).await {
+            Ok(guard) => guard,
+            Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
+                return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
+            }
+            Err(e) => return Err(e.into()),
+        };
 
     if let Some(parser) =
         crate::libsources::get_parser(&source.source_type, client.clone(), context)
     {
         let mut resolver = crate::libsources::SourceUrlResolver::new();
-        if let Ok(url) = resolver
-            .resolve(&source.urls, Some(client), Some(&track.file_path))
-            .await
-        {
-            parser
-                .delete(pool, &track.file_path, &url, &source.urls, true)
-                .await?;
-        }
+        let (url, mirror_remote) = if source.source_type == "tawai" {
+            (String::new(), source.rules.propagate_deletes)
+        } else {
+            match resolver
+                .resolve(&source.urls, Some(client), Some(&target.file_path))
+                .await
+            {
+                Ok(url) => (url, source.rules.propagate_deletes),
+                Err(e) => {
+                    let mirrors_remote = source.rules.propagate_deletes
+                        && matches!(source.source_type.as_str(), "jellyfin");
+                    if mirrors_remote {
+                        return Err(anyhow::anyhow!(
+                            "failed to resolve source URL for remote delete: {e}"
+                        ));
+                    }
+                    (String::new(), false)
+                }
+            }
+        };
+        parser
+            .delete(
+                pool,
+                &target.file_path,
+                Some(track_id),
+                Some(&source.id),
+                &url,
+                &source.urls,
+                mirror_remote,
+            )
+            .await?;
     }
 
-    delete_track_by_file_path(pool, &track.file_path).await?;
+    delete_track_by_id_in_source(pool, track_id, &source.id).await?;
     Ok(())
 }
 

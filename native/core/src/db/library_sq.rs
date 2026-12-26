@@ -3,6 +3,7 @@ use sqlx::{Row, SqlitePool};
 
 use super::library::{AlbumWriteMeta, TrackTagMeta};
 use crate::audio::tags::{AudioTag, derive_sort_name};
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::helper::sha256_hex;
 
@@ -33,6 +34,108 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
     } else {
         Ok(None)
     }
+}
+
+pub async fn lookup_track_with_rules(
+    pool: &SqlitePool,
+    track_id: &str,
+) -> Result<Option<(TrackInfo, SourceRules)>> {
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = ?"#,
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row {
+        let source_type: String = row.get("source_type");
+        let rules_json: String = row.get("source_rules");
+        let mut info = map_track_row(row);
+        info.artists = get_track_artists(pool, &info.id).await?;
+        Ok(Some((
+            info,
+            SourceRules::parse_for(&source_type, &rules_json),
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = ?"#,
+    )
+    .bind(track_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let source_type: String = row.get("source_type");
+    let rules_json: String = row.get("source_rules");
+    let mut info = map_track_row(row);
+    let artist_rows = sqlx::query(
+        r#"SELECT ar.id, ar.name, ar.sort_name, ar.mbid, ar.thumbnail_url,
+                  0 AS album_count,
+                  0 AS track_count
+           FROM track_artists ta
+           JOIN artists ar ON ta.artist_id = ar.id
+           WHERE ta.track_id = ?
+           ORDER BY ta.artist_id"#,
+    )
+    .bind(&info.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    info.artists = artist_rows.into_iter().map(map_artist_row).collect();
+    let rules = SourceRules::parse_for(&source_type, &rules_json);
+    let history_id = if rules.record_history {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO playback_history (id, user_id, track_id, source) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(track_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+        Some(id)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Some((info, rules, history_id)))
 }
 
 pub async fn lookup_track_by_file_path(
@@ -749,6 +852,19 @@ pub async fn delete_track_by_id(pool: &SqlitePool, track_id: &str) -> Result<()>
     Ok(())
 }
 
+pub async fn delete_track_by_id_in_source(
+    pool: &SqlitePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM tracks WHERE id = ? AND source_id = ?")
+        .bind(track_id)
+        .bind(source_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_all_library(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
 
@@ -1257,17 +1373,22 @@ pub async fn set_track_file_path(
     Ok(())
 }
 
-pub async fn update_file_hash_by_path(
+pub async fn update_file_hash_by_track_path(
     pool: &SqlitePool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> Result<()> {
-    sqlx::query("UPDATE tracks SET file_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE file_path = ?")
-        .bind(file_hash)
-        .bind(file_path)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE tracks SET file_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND file_path = ?",
+    )
+    .bind(file_hash)
+    .bind(track_id)
+    .bind(file_path)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
 }
 
 /// Apply a full tag-editor edit to an existing library track row.
@@ -1280,9 +1401,10 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &SqlitePool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &AudioTag,
     clear_cover: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
 
     // Track artists: the primary/combined entry carries the recording artist
@@ -1322,7 +1444,7 @@ pub async fn update_track_tags_from_audio_tag(
 
     // Set the editable track columns directly. Numeric fields use a `0`
     // sentinel for "absent", so keep the existing value in that case.
-    sqlx::query(
+    let updated = sqlx::query(
         r#"UPDATE tracks SET title = ?, album_id = ?, artist_id = ?,
            disc_num = COALESCE(?, disc_num),
            track_num = COALESCE(?, track_num),
@@ -1335,7 +1457,7 @@ pub async fn update_track_tags_from_audio_tag(
            lyrics = ?,
            cover = CASE WHEN ? THEN ? ELSE COALESCE(?, tracks.cover) END,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-           WHERE id = ?"#,
+           WHERE id = ? AND file_path = ?"#,
     )
     .bind(&tag.title)
     .bind(&album_id)
@@ -1353,8 +1475,14 @@ pub async fn update_track_tags_from_audio_tag(
     .bind(tag.cover.as_deref())
     .bind(tag.cover.as_deref())
     .bind(track_id)
+    .bind(expected_file_path)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
 
     // Rebuild track-artist links
     sqlx::query("DELETE FROM track_artists WHERE track_id = ?")
@@ -1400,7 +1528,7 @@ pub async fn update_track_tags_from_audio_tag(
     }
 
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Update the library row for `file_path` with an edited tag set. Returns
@@ -1418,10 +1546,7 @@ pub async fn sync_track_tags_by_file_path(
             .fetch_optional(pool)
             .await?;
     match track_id {
-        Some(id) => {
-            update_track_tags_from_audio_tag(pool, &id, tag, clear_cover).await?;
-            Ok(true)
-        }
+        Some(id) => update_track_tags_from_audio_tag(pool, &id, file_path, tag, clear_cover).await,
         None => Ok(false),
     }
 }
@@ -1561,4 +1686,310 @@ pub async fn find_or_create_collection(
         .execute(pool)
         .await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::database::{DatabaseManager, DatabasePool};
+
+    async fn sqlite_test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("test.db");
+        let pool = DatabaseManager::init_db(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("init db");
+        let DatabasePool::Sqlite(pool) = pool else {
+            panic!("expected sqlite pool");
+        };
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-1', 'owner-1', 'x', 'x1', 'x1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-1', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"read_only\":true}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert source");
+        sqlx::query("INSERT INTO artists (id, name) VALUES ('ar-1', 'Artist')")
+            .execute(&pool)
+            .await
+            .expect("insert artist");
+        sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al-1', 'Album', 'ar-1')")
+            .execute(&pool)
+            .await
+            .expect("insert album");
+        (dir, pool)
+    }
+
+    async fn insert_test_track(pool: &SqlitePool, id: &str, file_path: &str, title: &str) {
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES (?, ?, 'al-1', 'ar-1', ?, 'src-1')",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(file_path)
+        .execute(pool)
+        .await
+        .expect("insert track");
+        sqlx::query("INSERT INTO track_artists (track_id, artist_id) VALUES (?, 'ar-1')")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("insert track artist");
+    }
+
+    fn edited_tag() -> AudioTag {
+        AudioTag {
+            title: "Edited".into(),
+            artist: "New Artist".into(),
+            artists: vec!["New Artist".into()],
+            album: "New Album".into(),
+            album_artist: "New Artist".into(),
+            album_artists: vec!["New Artist".into()],
+            disc_number: 1,
+            track_number: 2,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn update_track_tags_requires_matching_id_and_expected_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/replaced.flac", "Old").await;
+
+        let changed = update_track_tags_from_audio_tag(
+            &pool,
+            "track-1",
+            "/music/old.flac",
+            &edited_tag(),
+            false,
+        )
+        .await
+        .expect("mismatched update");
+        assert!(!changed);
+        let title: String = sqlx::query_scalar("SELECT title FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("title");
+        assert_eq!(title, "Old");
+        let artists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artists")
+            .fetch_one(&pool)
+            .await
+            .expect("artist count");
+        assert_eq!(artists, 1);
+
+        let changed = update_track_tags_from_audio_tag(
+            &pool,
+            "track-1",
+            "/music/replaced.flac",
+            &edited_tag(),
+            false,
+        )
+        .await
+        .expect("matching update");
+        assert!(changed);
+        let title: String = sqlx::query_scalar("SELECT title FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("title");
+        assert_eq!(title, "Edited");
+        let artists = get_track_artists(&pool, "track-1")
+            .await
+            .expect("track artists");
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "New Artist");
+    }
+
+    #[tokio::test]
+    async fn lookup_track_with_rules_returns_track_and_rules_snapshot() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (track, rules) = lookup_track_with_rules(&pool, "track-1")
+            .await
+            .expect("lookup")
+            .expect("track");
+        assert_eq!(track.title, "Track");
+        assert_eq!(track.artists.len(), 1);
+        assert_eq!(track.artists[0].name, "Artist");
+        assert!(rules.read_only);
+        assert!(
+            lookup_track_with_rules(&pool, "missing")
+                .await
+                .expect("missing lookup")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_policy_binds_to_current_track_instance() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":false}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("disable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete old track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(!rules.record_history);
+        assert!(history_id.is_none());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 0);
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":true}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("enable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete opted-out track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (_, rules, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+                .await
+                .expect("record")
+                .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_rejects_mismatched_expected_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            Some("other-source"),
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("mismatched source must fail");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::SourceConflict(_))
+        ));
+        assert!(err.to_string().contains("not found in source"));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_reports_read_only_source_as_read_only() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query("UPDATE library_sources SET name = 'not found source' WHERE id = 'src-1'")
+            .execute(&pool)
+            .await
+            .expect("rename source");
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            None,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("read-only source must fail");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::ReadOnly(_))
+        ));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_in_source_preserves_replacement_at_same_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-2', 'local', '[\"/music\"]', 'Replacement', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-2', 'Replacement', 'al-1', 'ar-1', '/music/tone.flac', 'src-2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement track");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        crate::db::library::delete_track_by_id_in_source(&db_pool, "track-1", "src-1")
+            .await
+            .expect("delete original track");
+        let original: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("original count");
+        let replacement: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-2'")
+                .fetch_one(&pool)
+                .await
+                .expect("replacement count");
+        assert_eq!(original, 0);
+        assert_eq!(replacement, 1);
+    }
 }

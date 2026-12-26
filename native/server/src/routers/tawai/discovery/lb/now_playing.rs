@@ -45,21 +45,23 @@ pub async fn handle_update_now_playing(
         }
     };
 
-    match library::lookup_track(db.pool(), &payload.track_id).await {
-        Ok(Some(track)) => {
-            let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
-            if let Some(lb_token) = token {
-                let client = state.context.client().clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        listenbrainz::update_now_playing(&client, &lb_token, &track).await
-                    {
-                        tawai_core::utils::logger::error(&format!(
-                            "update now playing failed: {}",
-                            e
-                        ));
-                    }
-                });
+    match library::lookup_track_with_rules(db.pool(), &payload.track_id).await {
+        Ok(Some((track, rules))) => {
+            if rules.now_playing {
+                let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
+                if let Some(lb_token) = token {
+                    let client = state.context.client().clone();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            listenbrainz::update_now_playing(&client, &lb_token, &track).await
+                        {
+                            tawai_core::utils::logger::error(&format!(
+                                "update now playing failed: {}",
+                                e
+                            ));
+                        }
+                    });
+                }
             }
             Json(UpdateNowPlayingResponse {
                 id: payload.id,
@@ -67,7 +69,7 @@ pub async fn handle_update_now_playing(
             })
             .into_response()
         }
-        _ => (
+        Ok(None) => (
             axum::http::StatusCode::NOT_FOUND,
             Json(UpdateNowPlayingResponse {
                 id: payload.id,
@@ -75,5 +77,16 @@ pub async fn handle_update_now_playing(
             }),
         )
             .into_response(),
+        Err(e) => {
+            tawai_core::utils::logger::error(&format!("load now-playing track failed: {}", e));
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(UpdateNowPlayingResponse {
+                    id: payload.id,
+                    success: false,
+                }),
+            )
+                .into_response()
+        }
     }
 }

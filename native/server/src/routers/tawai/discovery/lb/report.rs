@@ -4,6 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use tawai_core::db::{account, database::DatabasePool, history, library};
+use tawai_core::libsources::rule::report_allows_scrobble;
 use tawai_core::signals::playback::{ReportPlaybackRequest, ReportPlaybackResponse};
 
 use crate::utils::server::SharedState;
@@ -44,60 +45,79 @@ pub async fn handle_report_playback(
         }
     };
 
-    match history::record_playback(db.pool(), &user.id, &payload.track_id, &payload.source).await {
-        Ok(hid) => {
-            if payload.source != "jellyfin" {
-                let mk = match state.master_key() {
-                    Ok(key) => key,
-                    Err(status) => return status.into_response(),
-                };
-                let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
-                if let Some(lb_token) = token {
-                    if let Ok(Some(track)) =
-                        library::lookup_track(db.pool(), &payload.track_id).await
-                    {
-                        let client = state.context.client().clone();
-                        let pool = match db.pool() {
-                            DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
-                            DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
-                        };
-                        tokio::spawn(async move {
-                            match tawai_core::discovery::listenbrainz::scrobble(
-                                &client, &lb_token, &track,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    let _ = history::mark_scrobbled(&pool, &hid).await;
-                                }
-                                Err(e) => {
-                                    tawai_core::utils::logger::error(&format!(
-                                        "scrobble failed: {}",
-                                        e
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-
-            Json(ReportPlaybackResponse {
-                id: payload.id,
-                success: true,
-            })
-            .into_response()
-        }
-        Err(e) => {
-            tawai_core::utils::logger::error(&format!("record playback failed: {}", e));
-            (
+    let (track, rules, history_id) = match library::lookup_track_with_rules_and_record_playback(
+        db.pool(),
+        &user.id,
+        &payload.track_id,
+        &payload.source,
+    )
+    .await
+    {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            tawai_core::utils::logger::error(&format!(
+                "load playback track failed: track {} not found",
+                payload.track_id
+            ));
+            return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ReportPlaybackResponse {
                     id: payload.id,
                     success: false,
                 }),
             )
-                .into_response()
+                .into_response();
+        }
+        Err(e) => {
+            tawai_core::utils::logger::error(&format!("load playback track failed: {}", e));
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ReportPlaybackResponse {
+                    id: payload.id,
+                    success: false,
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if report_allows_scrobble(&rules, &payload.source) {
+        let mk = match state.master_key() {
+            Ok(key) => key,
+            Err(status) => return status.into_response(),
+        };
+        let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
+        if let Some(lb_token) = token {
+            let client = state.context.client().clone();
+            let pool = match db.pool() {
+                DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
+                DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
+            };
+            tokio::spawn(async move {
+                match tawai_core::discovery::listenbrainz::scrobble(&client, &lb_token, &track)
+                    .await
+                {
+                    Ok(()) => {
+                        if let Some(hid) = history_id
+                            && let Err(e) = history::mark_scrobbled(&pool, &hid).await
+                        {
+                            tawai_core::utils::logger::error(&format!(
+                                "mark scrobbled failed: {}",
+                                e
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        tawai_core::utils::logger::error(&format!("scrobble failed: {}", e));
+                    }
+                }
+            });
         }
     }
+
+    Json(ReportPlaybackResponse {
+        id: payload.id,
+        success: true,
+    })
+    .into_response()
 }

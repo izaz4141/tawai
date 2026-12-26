@@ -1,13 +1,13 @@
 use axum::{
     Json,
-    extract::{Multipart, State},
+    extract::{Extension, Multipart, State},
     http::StatusCode,
     response::IntoResponse,
 };
 
 use tawai_core::{
     audio,
-    db::library,
+    db::{account, library, library_source},
     signals::metadata::{
         ReadFileTagsBytesRequest, ReadFileTagsRequest, ReadFileTagsResponse,
         WriteFileTagsBytesRequest, WriteFileTagsBytesResponse, WriteFileTagsRequest,
@@ -64,10 +64,101 @@ pub async fn handle_read_file_tags(
 )]
 pub async fn handle_write_file_tags(
     state: State<SharedState>,
+    Extension(user_id): Extension<String>,
     Json(body): Json<WriteFileTagsRequest>,
 ) -> impl IntoResponse {
-    let path = std::path::PathBuf::from(&body.path);
+    let requested_path = std::path::PathBuf::from(&body.path);
     let sync_database = body.sync_database;
+
+    let mk = match state.master_key() {
+        Ok(key) => key,
+        Err(status) => {
+            return (
+                status,
+                Json(WriteFileTagsResponse {
+                    id: body.id,
+                    success: false,
+                    error: Some("Master key unavailable".to_string()),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let db = state.context.db().await;
+    let user = match account::get_user_by_id(db.pool(), &user_id, &mk).await {
+        Ok(user) => user,
+        Err(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(WriteFileTagsResponse {
+                    id: body.id,
+                    success: false,
+                    error: Some("User not found".to_string()),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let target = match library_source::resolve_tag_write_target_for(
+        db.pool(),
+        &requested_path,
+        &mk,
+        &user.id,
+        &user.role,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(e) => {
+            tawai_core::utils::logger::error(&format!(
+                "failed to resolve tag write target for {}: {e}",
+                body.path
+            ));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(WriteFileTagsResponse {
+                    id: body.id,
+                    success: false,
+                    error: Some(e.to_string()),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if let Some(source) = target.source.as_ref() {
+        if !library_source::can_access_source(
+            &source.owner_id,
+            &user.id,
+            &user.role,
+            &source.access_rule,
+        ) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(WriteFileTagsResponse {
+                    id: body.id,
+                    success: false,
+                    error: Some("User does not have access to this library source".to_string()),
+                }),
+            )
+                .into_response();
+        }
+        if source.rules.read_only {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(WriteFileTagsResponse {
+                    id: body.id,
+                    success: false,
+                    error: Some(format!("Library source '{}' is read-only", source.name)),
+                }),
+            )
+                .into_response();
+        }
+    }
+    let path = target.canonical_path.clone();
+    let sync_path = target
+        .catalog_file_path
+        .clone()
+        .unwrap_or_else(|| body.path.clone());
 
     let tag = audio::tags::AudioTag {
         title: body.title,
@@ -110,40 +201,53 @@ pub async fn handle_write_file_tags(
         audio::tags::TagWritePolicy::replace(body.clear_cover),
     ) {
         Ok(()) => {
-            let db = state.context.db().await;
-            // Mirror the edit to the remote tawai source (best-effort).
-            if let Ok(mk) = state.master_key()
-                && let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
-                    db.pool(),
-                    &path.to_string_lossy(),
+            // Mirror the edit to the authorized remote tawai source (best-effort).
+            if let (Some(source), Some(track_id)) =
+                (target.source.as_ref(), target.track_id.as_deref())
+            {
+                if let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
+                    source,
+                    track_id,
                     &tag,
                     body.clear_cover,
                     state.context.client(),
-                    &mk,
-                )
-                .await
-            {
-                tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
-            }
-            // Reflect the edit in this library's row so it does not wait for a
-            // rescan. Best-effort: the write already succeeded.
-            let sync_ok = if sync_database {
-                match library::sync_track_tags_by_file_path(
-                    db.pool(),
-                    &body.path,
-                    &tag,
-                    body.clear_cover,
                 )
                 .await
                 {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tawai_core::utils::logger::warn(&format!(
-                            "failed to sync library row after tag write for {}: {e}",
-                            body.path
-                        ));
-                        false
-                    }
+                    tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
+                }
+            }
+            // Reflect the edit in this library's row so it does not wait for a
+            // rescan. Best-effort: the write already succeeded.
+            let track_id = target.track_id.as_deref();
+            let sync_ok = if sync_database {
+                match track_id {
+                    Some(track_id) => match library::update_track_tags_from_audio_tag(
+                        db.pool(),
+                        track_id,
+                        &sync_path,
+                        &tag,
+                        body.clear_cover,
+                    )
+                    .await
+                    {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            tawai_core::utils::logger::warn(&format!(
+                                "skipped library row sync after tag write for {}: track row changed",
+                                sync_path
+                            ));
+                            false
+                        }
+                        Err(e) => {
+                            tawai_core::utils::logger::warn(&format!(
+                                "failed to sync library row after tag write for {}: {e}",
+                                sync_path
+                            ));
+                            false
+                        }
+                    },
+                    None => true,
                 }
             } else {
                 true
@@ -153,24 +257,34 @@ pub async fn handle_write_file_tags(
             // place (or when DB sync is disabled), so a failed sync leaves the
             // row in its prior, self-consistent state instead of pairing stale
             // tags with a fresh hash.
-            if sync_ok {
-                if let Ok(hash) = tawai_core::libsources::local::hash_file(&path) {
-                    if let Err(e) =
-                        library::update_file_hash_by_path(db.pool(), &path.to_string_lossy(), &hash)
-                            .await
-                    {
-                        tawai_core::utils::logger::warn(&format!(
-                            "failed to update stored file_hash after tag write for {}: {}",
-                            path.display(),
-                            e
-                        ));
-                    }
-                } else {
-                    tawai_core::utils::logger::warn(&format!(
-                        "failed to compute file_hash after tag write for {}",
-                        path.display()
-                    ));
+            if sync_ok
+                && let Some(track_id) = track_id
+                && let Ok(hash) = tawai_core::libsources::local::hash_file(&path)
+            {
+                match library::update_file_hash_by_track_path(
+                    db.pool(),
+                    track_id,
+                    &sync_path,
+                    &hash,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => tawai_core::utils::logger::warn(&format!(
+                        "skipped file_hash update after tag write for {}: track row changed",
+                        sync_path
+                    )),
+                    Err(e) => tawai_core::utils::logger::warn(&format!(
+                        "failed to update stored file_hash after tag write for {}: {}",
+                        path.display(),
+                        e
+                    )),
                 }
+            } else if sync_ok && track_id.is_some() {
+                tawai_core::utils::logger::warn(&format!(
+                    "failed to compute file_hash after tag write for {}",
+                    path.display()
+                ));
             }
             Json(WriteFileTagsResponse {
                 id: body.id,

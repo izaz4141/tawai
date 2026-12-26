@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::audio::tags;
 use crate::db::database::DatabasePool;
-use crate::db::library;
+use crate::db::{library, library_source};
 use crate::signals::tools::{RomajizeLyricsRequest, RomajizeLyricsResponse, WriteLyricsResult};
 use crate::utils::romajize;
 
@@ -106,6 +106,12 @@ pub async fn write_track_lyrics(
     let track = library::lookup_track(pool, track_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Track not found: {}", track_id))?;
+
+    if let Some(rules) = library_source::get_rules_by_track_id(pool, track_id).await? {
+        if rules.read_only {
+            anyhow::bail!("track source is read-only");
+        }
+    }
 
     let path = Path::new(&track.file_path);
 

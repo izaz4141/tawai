@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::libsources::rule::{SourceRules, SourceRulesPatch};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct TrackInfo {
@@ -210,6 +212,7 @@ pub struct LibrarySourceInfo {
     pub last_sync_at: Option<String>,
     pub owner_id: String,
     pub access_rule: String,
+    pub rules: SourceRules,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -482,6 +485,10 @@ pub struct AddLibrarySourceRequest {
     pub urls: Vec<String>,
     pub name: String,
     pub source_type: String,
+    #[serde(default)]
+    pub access_rule: String,
+    #[serde(default)]
+    pub rules: SourceRulesPatch,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -489,6 +496,14 @@ pub struct AddLibrarySourceResponse {
     pub id: String,
     pub source_id: String,
     pub success: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct UpdateLibrarySourceRequest {
+    pub name: Option<String>,
+    pub access_rule: Option<String>,
+    pub rules: SourceRulesPatch,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]

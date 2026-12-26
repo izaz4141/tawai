@@ -189,8 +189,19 @@ pub async fn resolve_stream_url(
 }
 
 /// Delete a recommendation track from the library.
-pub async fn delete(pool: &DatabasePool, file_path: &str) -> Result<()> {
-    library::delete_track_by_file_path(pool, file_path).await
+pub async fn delete(
+    pool: &DatabasePool,
+    track_id: Option<&str>,
+    source_id: Option<&str>,
+    file_path: &str,
+) -> Result<()> {
+    match (track_id, source_id) {
+        (Some(track_id), Some(source_id)) => {
+            library::delete_track_by_id_in_source(pool, track_id, source_id).await
+        }
+        (Some(track_id), None) => library::delete_track_by_id(pool, track_id).await,
+        _ => library::delete_track_by_file_path(pool, file_path).await,
+    }
 }
 
 /// Download a recommendation track: resolve the single direct audio URL via
@@ -226,7 +237,7 @@ pub async fn download(
     let dest = Path::new(dest_path);
     let editable_sources = library_source::list_all_sources(pool, master_key).await?;
     let local_source = editable_sources.iter().find(|s| {
-        crate::libsources::is_editable(&s.source_type)
+        s.rules.is_editable(&s.source_type)
             && s.urls.iter().any(|u| {
                 if s.source_type == "tawai" && u.starts_with("tawai://") {
                     return false;

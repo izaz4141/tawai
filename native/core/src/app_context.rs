@@ -500,9 +500,12 @@ impl AppContext {
                         continue;
                     }
                 };
-                let sources = library_source::list_all_sources(db.pool(), &scan_mk)
+                let sources: Vec<_> = library_source::list_all_sources(db.pool(), &scan_mk)
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.rules.auto_scan)
+                    .collect();
 
                 if sources.is_empty() {
                     continue;
