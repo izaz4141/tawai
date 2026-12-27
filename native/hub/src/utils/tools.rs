@@ -137,6 +137,18 @@ pub async fn handle_batch_rename_apply(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
+        let mk = match crate::utils::master_key_or_log(&context) {
+            Some(key) => key,
+            None => {
+                BatchRenameApplyResponse {
+                    id: msg.id,
+                    results: vec![],
+                    error: Some("Master key unavailable".to_string()),
+                }
+                .send_signal_to_dart();
+                continue;
+            }
+        };
         // The apply always renames with the global naming pattern: a
         // client-supplied pattern is only an override for the preview, and the
         // request carries no pattern field at all — a client snapshot can
@@ -150,6 +162,7 @@ pub async fn handle_batch_rename_apply(context: Arc<AppContext>) {
             &msg.track_ids,
             &pattern,
             &msg.user_id,
+            &mk,
         )
         .await
         {
@@ -221,7 +234,19 @@ pub async fn handle_write_track_lyrics(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
-        match tools::lyrics::write_track_lyrics(db.pool(), &msg.track_id, &msg.lyrics).await {
+        let mk = match crate::utils::master_key_or_log(&context) {
+            Some(key) => key,
+            None => {
+                WriteTrackLyricsResponse {
+                    id: msg.id,
+                    success: false,
+                    error: Some("Master key unavailable".to_string()),
+                }
+                .send_signal_to_dart();
+                continue;
+            }
+        };
+        match tools::lyrics::write_track_lyrics(db.pool(), &msg.track_id, &msg.lyrics, &mk).await {
             Ok(result) => {
                 WriteTrackLyricsResponse {
                     id: msg.id,

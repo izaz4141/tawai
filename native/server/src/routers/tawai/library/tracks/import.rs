@@ -95,6 +95,8 @@ pub async fn handle_import_track(
         &source,
         &bytes,
         &filename,
+        &user.id,
+        &user.role,
         state.context.client(),
         &mk,
         Arc::downgrade(&state.context),

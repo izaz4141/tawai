@@ -12,6 +12,7 @@ use crate::libsources::SourceUrlResolver;
 use crate::libsources::rule::SourceRules;
 use crate::signals::tools::{NamingViolation, RenamePreview};
 use nadeko_core::config::{AppConfig, defaults, get_path};
+use nadeko_core::master_key::KeyBytes;
 
 /// The default library naming pattern, used everywhere a naming schema is
 /// required but none is configured. May contain subdirectories (`/`).
@@ -384,6 +385,7 @@ pub async fn batch_rename_apply(
     track_ids: &[String],
     pattern: &str,
     user_id: &str,
+    master_key: &KeyBytes,
 ) -> Result<Vec<RenamePreview>> {
     let role = rename_access_role(pool, user_id).await?;
     let ids: Vec<String> = track_ids
@@ -398,8 +400,6 @@ pub async fn batch_rename_apply(
     let by_id: HashMap<String, RenameTrackDb> =
         rows.into_iter().map(|r| (r.track_id.clone(), r)).collect();
 
-    let mut resolver = SourceUrlResolver::new();
-
     let mut results = Vec::new();
     for i in 0..file_paths.len() {
         let track_id = track_ids.get(i).map(String::as_str).unwrap_or("");
@@ -407,22 +407,7 @@ pub async fn batch_rename_apply(
             Some(row) if !can_access_rename_row(row, user_id, &role) => {
                 Err(anyhow::anyhow!("no access to source"))
             }
-            Some(row) => {
-                // The database record is authoritative for which file a track
-                // is, so a request cannot move a file outside the caller's
-                // accessible sources.
-                let path = Path::new(&row.file_path);
-                match resolver
-                    .resolve(&row.urls, None, Some(row.file_path.as_str()))
-                    .await
-                {
-                    Ok(root) => {
-                        let tag = build_audio_tag(row);
-                        move_file_into_source(path, &root, Some(pattern), &tag)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
+            Some(row) => apply_rename_row(pool, row, pattern, user_id, master_key).await,
             None => Err(anyhow::anyhow!("no database record for track")),
         };
         let file_path = by_id
@@ -431,18 +416,6 @@ pub async fn batch_rename_apply(
             .unwrap_or_else(|| file_paths.get(i).cloned().unwrap_or_default());
         match result {
             Ok(new_path) => {
-                if let Err(e) = crate::db::library::set_track_file_path(
-                    pool,
-                    track_id,
-                    &new_path.to_string_lossy(),
-                )
-                .await
-                {
-                    crate::utils::logger::warn(&format!(
-                        "failed to persist new path for track {}: {e}",
-                        track_id
-                    ));
-                }
                 results.push(RenamePreview {
                     file_path,
                     expected_path: new_path.to_string_lossy().to_string(),
@@ -458,6 +431,51 @@ pub async fn batch_rename_apply(
     }
 
     Ok(results)
+}
+
+async fn apply_rename_row(
+    pool: &DatabasePool,
+    row: &RenameTrackDb,
+    pattern: &str,
+    user_id: &str,
+    master_key: &KeyBytes,
+) -> Result<PathBuf> {
+    let source = crate::db::library_source::get_source_by_id(pool, &row.source_id, master_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("library source not found"))?;
+    let guard = crate::db::library_source::guard_source_mutation(pool, &source, master_key).await?;
+    let fresh = guard.source();
+    let current_role = crate::db::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("user {user_id} not found"))?;
+    if !crate::db::library_source::can_access_source(
+        &fresh.owner_id,
+        user_id,
+        &current_role,
+        &fresh.access_rule,
+    ) {
+        anyhow::bail!("no access to source");
+    }
+
+    // The database record is authoritative for which file a track is, so a
+    // request cannot move a file outside the caller's accessible sources.
+    let path = Path::new(&row.file_path);
+    let mut resolver = SourceUrlResolver::new();
+    let root = resolver
+        .resolve(&fresh.urls, None, Some(row.file_path.as_str()))
+        .await?;
+    let tag = build_audio_tag(row);
+    let new_path = move_file_into_source(path, &root, Some(pattern), &tag)?;
+    if let Err(e) =
+        crate::db::library::set_track_file_path(pool, &row.track_id, &new_path.to_string_lossy())
+            .await
+    {
+        crate::utils::logger::warn(&format!(
+            "failed to persist new path for track {}: {e}",
+            row.track_id
+        ));
+    }
+    Ok(new_path)
 }
 
 /// Preview renaming using database metadata (fast, no file I/O).
@@ -533,6 +551,7 @@ fn can_access_rename_row(row: &RenameTrackDb, user_id: &str, role: &str) -> bool
 #[derive(Debug, Clone)]
 pub(crate) struct RenameTrackDb {
     pub track_id: String,
+    pub source_id: String,
     pub file_path: String,
     pub urls: Vec<String>,
     /// Owner of the library source the track belongs to, used for the
@@ -690,7 +709,7 @@ async fn build_violations(rows: Vec<RenameTrackDb>, pattern: &str) -> Vec<Naming
     violations
 }
 
-const SQ_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.file_path, t.title,
+const SQ_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
     COALESCE(ar.name, '') AS artist_name,
     COALESCE(aa.name, '') AS album_artist,
     COALESCE(a.title, '') AS album_title,
@@ -710,7 +729,7 @@ const SQ_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.file_path, t.
     LEFT JOIN artists aa ON a.artist_id = aa.id
     JOIN library_sources ls ON t.source_id = ls.id"#;
 
-const PG_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.file_path, t.title,
+const PG_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
     COALESCE(ar.name, '') AS artist_name,
     COALESCE(aa.name, '') AS album_artist,
     COALESCE(a.title, '') AS album_title,
@@ -815,6 +834,7 @@ async fn fetch_rename_tracks_by_ids_pg(
 pub(crate) fn rename_track_from_sq_row(row: &sqlx::sqlite::SqliteRow) -> RenameTrackDb {
     RenameTrackDb {
         track_id: row.get("track_id"),
+        source_id: row.get("source_id"),
         file_path: row.get("file_path"),
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
@@ -844,6 +864,7 @@ pub(crate) fn rename_track_from_sq_row(row: &sqlx::sqlite::SqliteRow) -> RenameT
 pub(crate) fn rename_track_from_pg_row(row: &sqlx::postgres::PgRow) -> RenameTrackDb {
     RenameTrackDb {
         track_id: row.get("track_id"),
+        source_id: row.get("source_id"),
         file_path: row.get("file_path"),
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
@@ -1150,6 +1171,7 @@ mod tests {
     fn rename_track(artist: &str, album_artist: &str, track_artists: &[&str]) -> RenameTrackDb {
         RenameTrackDb {
             track_id: "t1".to_string(),
+            source_id: "source-1".to_string(),
             file_path: "/music/raw.mp3".to_string(),
             urls: vec!["/music".to_string()],
             source_owner_id: "owner".to_string(),

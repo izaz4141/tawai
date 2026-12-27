@@ -1992,4 +1992,137 @@ mod tests {
         assert_eq!(original, 0);
         assert_eq!(replacement, 1);
     }
+
+    #[tokio::test]
+    async fn delete_track_uses_propagate_deletes_toggled_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x22u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &["tawai://127.0.0.1:1@secret?source_id=shared&scheme=http".to_string()],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-tawai', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x22u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-tawai",
+                Some(&delete_source_id),
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE library_sources SET rules = ? WHERE id = ?")
+            .bind(r#"{"propagate_deletes":false}"#)
+            .bind(&source_id)
+            .execute(&pool)
+            .await
+            .expect("disable propagation");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        result.expect("delete with propagation disabled must not contact peer");
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-tawai'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_rechecks_access_after_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("track.wav");
+        std::fs::write(&file, b"track").expect("write track");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('user-2', 'user-2', 'x', 'x2', 'x2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user-2");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-shared', 'local', '[\"/music\"]', 'Shared', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert shared source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-shared', 'Track', 'al-1', 'ar-1', ?, 'src-shared')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert shared track");
+
+        let lock = crate::db::library_source::lock_source_mutation("src-shared").await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x33u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "user-2",
+                "track-shared",
+                Some("src-shared"),
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE library_sources SET access_rule = 'owner' WHERE id = 'src-shared'")
+            .execute(&pool)
+            .await
+            .expect("revoke access");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("revoked access must fail delete");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::Forbidden(_))
+        ));
+        assert!(file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-shared'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+    }
 }

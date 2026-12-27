@@ -901,7 +901,7 @@ pub async fn delete_track(
         ))));
     }
 
-    let _mutation_guard =
+    let mutation_guard =
         match super::library_source::guard_source_mutation(pool, &source, master_key).await {
             Ok(guard) => guard,
             Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
@@ -909,6 +909,24 @@ pub async fn delete_track(
             }
             Err(e) => return Err(e.into()),
         };
+    let source = mutation_guard.source();
+    let current_role = super::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+                "User {user_id} not found"
+            )))
+        })?;
+    if !super::library_source::can_access_source(
+        &source.owner_id,
+        user_id,
+        &current_role,
+        &source.access_rule,
+    ) {
+        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+            "User {user_id} does not have access to track {track_id}"
+        ))));
+    }
 
     if let Some(parser) =
         crate::libsources::get_parser(&source.source_type, client.clone(), context)

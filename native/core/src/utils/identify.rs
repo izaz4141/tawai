@@ -400,6 +400,30 @@ pub async fn apply_identification(
         }
     }
 
+    let mutation_guard =
+        match library_source::guard_source_mutation(pool, &source, master_key).await {
+            Ok(guard) => guard,
+            Err(e) => return Err(e.into()),
+        };
+    let source = mutation_guard.source();
+    let current_role = crate::db::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| anyhow!("User {user_id} not found"))?;
+    if !library_source::can_access_source(
+        &source.owner_id,
+        user_id,
+        &current_role,
+        &source.access_rule,
+    ) {
+        return Err(anyhow!("No access to the library source: {}", source.name));
+    }
+    if !source.rules.is_editable(&source.source_type) {
+        return Err(anyhow!(
+            "Cannot apply identification to non-editable source: {}",
+            source.source_type
+        ));
+    }
+
     let file_path = PathBuf::from(&file_path);
     // The identify flow patches the on-disk tags but may carry explicit
     // artist/album-artist lists from the comparison sheet.

@@ -289,17 +289,24 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
                 continue;
             }
         };
-        if let Some(source) = target.source.as_ref() {
-            if source.rules.read_only {
-                WriteFileTagsResponse {
-                    id: msg.id,
-                    success: false,
-                    error: Some(format!("Library source '{}' is read-only", source.name)),
+        let _source_guard = if let Some(source) = target.source.as_ref() {
+            match tawai_core::db::library_source::guard_source_mutation(db.pool(), source, &mk)
+                .await
+            {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    WriteFileTagsResponse {
+                        id: msg.id,
+                        success: false,
+                        error: Some(e.to_string()),
+                    }
+                    .send_signal_to_dart();
+                    continue;
                 }
-                .send_signal_to_dart();
-                continue;
             }
-        }
+        } else {
+            None
+        };
         let path = target.canonical_path.clone();
 
         let tag = audio::tags::AudioTag {

@@ -71,6 +71,13 @@ impl std::error::Error for SourceMutationError {
 
 pub struct SourceMutationGuard {
     _guard: OwnedMutexGuard<()>,
+    source: LibrarySourceInfo,
+}
+
+impl SourceMutationGuard {
+    pub fn source(&self) -> &LibrarySourceInfo {
+        &self.source
+    }
 }
 
 /// Serialize a source mutation against `update_source`/`remove_source`, then
@@ -105,7 +112,10 @@ pub async fn guard_source_mutation(
             current.name
         )));
     }
-    Ok(SourceMutationGuard { _guard: guard })
+    Ok(SourceMutationGuard {
+        _guard: guard,
+        source: current,
+    })
 }
 
 fn local_path_from_url(url: &str) -> Option<PathBuf> {

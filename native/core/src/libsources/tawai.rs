@@ -292,6 +292,8 @@ pub async fn import_into_source(
     source: &LibrarySourceInfo,
     file_bytes: &[u8],
     filename: &str,
+    user_id: &str,
+    role: &str,
     client: &reqwest::Client,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
@@ -302,7 +304,9 @@ pub async fn import_into_source(
             source.source_type
         );
     }
-    let root = local_root(&source.urls).context("import source has no local directory root")?;
+    if !library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule) {
+        anyhow::bail!("no access to library source '{}'", source.name);
+    }
 
     let temp_name = Path::new(filename)
         .file_name()
@@ -312,31 +316,82 @@ pub async fn import_into_source(
     let temp_path = std::env::temp_dir().join(temp_name);
     tokio::fs::write(&temp_path, file_bytes).await?;
 
-    let (tag, _, _, _) = crate::audio::tags::read_audio_tags(&temp_path)?;
+    let (tag, _, _, _) = match crate::audio::tags::read_audio_tags(&temp_path) {
+        Ok(tag) => tag,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e);
+        }
+    };
     // The naming scheme is the live global config pattern, re-read at the
     // point of use: the import must land under the same layout the scan
     // enumerates. `None` would mean "flat, keep the original stem".
     let pattern = Some(config_naming_pattern(&context).await);
 
-    let final_path =
-        crate::tools::rename::move_file_into_source(&temp_path, root, pattern.as_deref(), &tag)?;
-
-    if let Err(e) = crate::audio::tags::write_audio_tags(
-        &final_path,
-        &tag,
-        crate::audio::tags::TagWritePolicy::patch(),
-    ) {
-        logger::warn(&format!(
-            "failed to write tags to imported file {}: {}",
-            final_path.display(),
-            e
-        ));
+    let guard = match library_source::guard_source_mutation(pool, source, master_key).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e.into());
+        }
+    };
+    let current_source = guard.source().clone();
+    let mutation = async {
+        let current_role = crate::db::account::get_user_role(pool, user_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("User {user_id} not found"))?;
+        if !library_source::can_access_source(
+            &current_source.owner_id,
+            user_id,
+            &current_role,
+            &current_source.access_rule,
+        ) {
+            anyhow::bail!("no access to library source '{}'", current_source.name);
+        }
+        if !current_source
+            .rules
+            .is_editable(&current_source.source_type)
+        {
+            anyhow::bail!(
+                "cannot import into non-editable source: {}",
+                current_source.source_type
+            );
+        }
+        let root = local_root(&current_source.urls)
+            .context("import source has no local directory root")?;
+        let final_path = crate::tools::rename::move_file_into_source(
+            &temp_path,
+            root,
+            pattern.as_deref(),
+            &tag,
+        )?;
+        if let Err(e) = crate::audio::tags::write_audio_tags(
+            &final_path,
+            &tag,
+            crate::audio::tags::TagWritePolicy::patch(),
+        ) {
+            logger::warn(&format!(
+                "failed to write tags to imported file {}: {}",
+                final_path.display(),
+                e
+            ));
+        }
+        Ok(final_path)
     }
+    .await;
+    drop(guard);
+    let final_path = match mutation {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e);
+        }
+    };
 
     let scan_result = crate::audio::scan::run_scan(
         pool,
         client.clone(),
-        std::slice::from_ref(source),
+        std::slice::from_ref(&current_source),
         false,
         None,
         master_key,
@@ -347,7 +402,7 @@ pub async fn import_into_source(
     if let Some(err) = scan_result.error {
         logger::warn(&format!(
             "failed to scan source '{}' after import: {}",
-            source.name, err
+            current_source.name, err
         ));
     }
 
@@ -1263,12 +1318,12 @@ fn configured_tawai_delete_peers(
 ) -> Result<Vec<RemoteConn>> {
     let mut peers = Vec::new();
     let mut seen = HashSet::new();
-    for url in urls {
+    for (index, url) in urls.iter().enumerate() {
         if !url.starts_with("tawai://") {
             continue;
         }
-        let conn =
-            parse_tawai_url(url).with_context(|| format!("invalid tawai peer URL '{url}'"))?;
+        let conn = parse_tawai_url(url)
+            .with_context(|| format!("invalid tawai peer URL at index {index}"))?;
         let source_id = conn
             .source_id
             .as_deref()
@@ -2221,6 +2276,17 @@ mod tests {
                 .iter()
                 .any(|r| r.starts_with("DELETE "))
         );
+    }
+
+    #[test]
+    fn configured_delete_peers_redacts_api_key_from_parse_error() {
+        let secret = "super-secret-api-key";
+        let urls = vec![format!("tawai://host:8080@{secret}?source_id=shared")];
+        let err = configured_tawai_delete_peers(&urls, "shared")
+            .expect_err("missing scheme must fail peer parsing");
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid tawai peer URL at index 0"));
+        assert!(!message.contains(secret));
     }
 
     #[tokio::test]

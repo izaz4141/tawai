@@ -99,7 +99,7 @@ pub async fn handle_write_file_tags(
                 .into_response();
         }
     };
-    let target = match library_source::resolve_tag_write_target_for(
+    let mut target = match library_source::resolve_tag_write_target_for(
         db.pool(),
         &requested_path,
         &mk,
@@ -142,18 +142,83 @@ pub async fn handle_write_file_tags(
             )
                 .into_response();
         }
-        if source.rules.read_only {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(WriteFileTagsResponse {
-                    id: body.id,
-                    success: false,
-                    error: Some(format!("Library source '{}' is read-only", source.name)),
-                }),
-            )
-                .into_response();
-        }
     }
+    let _source_guard = if let Some(source) = target.source.as_ref() {
+        match library_source::guard_source_mutation(db.pool(), source, &mk).await {
+            Ok(guard) => {
+                let fresh = guard.source().clone();
+                let current_role = match account::get_user_role(db.pool(), &user.id).await {
+                    Ok(Some(role)) => role,
+                    Ok(None) => {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(WriteFileTagsResponse {
+                                id: body.id,
+                                success: false,
+                                error: Some("User not found".to_string()),
+                            }),
+                        )
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(WriteFileTagsResponse {
+                                id: body.id,
+                                success: false,
+                                error: Some(e.to_string()),
+                            }),
+                        )
+                            .into_response();
+                    }
+                };
+                if !library_source::can_access_source(
+                    &fresh.owner_id,
+                    &user.id,
+                    &current_role,
+                    &fresh.access_rule,
+                ) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(WriteFileTagsResponse {
+                            id: body.id,
+                            success: false,
+                            error: Some(
+                                "User does not have access to this library source".to_string(),
+                            ),
+                        }),
+                    )
+                        .into_response();
+                }
+                target.source = Some(fresh);
+                Some(guard)
+            }
+            Err(library_source::SourceMutationError::ReadOnly(message)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(WriteFileTagsResponse {
+                        id: body.id,
+                        success: false,
+                        error: Some(message),
+                    }),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(WriteFileTagsResponse {
+                        id: body.id,
+                        success: false,
+                        error: Some(e.to_string()),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     let path = target.canonical_path.clone();
     let sync_path = target
         .catalog_file_path
