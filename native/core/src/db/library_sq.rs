@@ -2421,4 +2421,150 @@ mod tests {
                 .expect("track count");
         assert_eq!(exists, 1);
     }
+
+    #[tokio::test]
+    async fn delete_track_releases_guard_during_peer_delete_and_revalidates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x35u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let (delete_started_tx, delete_started_rx) = tokio::sync::oneshot::channel();
+        let (release_delete_tx, release_delete_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut delete_started_tx = Some(delete_started_tx);
+            let mut release_delete_rx = Some(release_delete_rx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let request_line = head.lines().next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let (status, reason, body) = if method == "GET"
+                    && target.starts_with("/api/tawai/library/tracks/by-source/")
+                {
+                    (
+                        200,
+                        "OK",
+                        r#"{"id":"","tracks":[{"id":"track-peer"}]}"#.to_string(),
+                    )
+                } else if method == "DELETE" && target.starts_with("/api/tawai/library/tracks/") {
+                    if let Some(tx) = delete_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_delete_rx.take() {
+                        let _ = rx.await;
+                    }
+                    (200, "OK", String::new())
+                } else {
+                    (404, "Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[format!(
+                "tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"
+            )],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x35u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-peer",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), delete_started_rx)
+            .await
+            .expect("peer DELETE started")
+            .expect("peer DELETE signal");
+
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::db::library_source::lock_source_mutation(&source_id),
+        )
+        .await
+        .expect("source guard must be released during peer DELETE");
+        sqlx::query("UPDATE library_sources SET rules = ? WHERE id = ?")
+            .bind(r#"{"read_only":true}"#)
+            .bind(&source_id)
+            .execute(&pool)
+            .await
+            .expect("mark source read-only");
+        drop(guard);
+        let _ = release_delete_tx.send(());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("read-only transition must reject local delete");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::ReadOnly(_))
+        ));
+        assert!(file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+        server.abort();
+    }
 }

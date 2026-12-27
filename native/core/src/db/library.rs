@@ -838,6 +838,48 @@ impl std::fmt::Display for DeleteTrackError {
 
 impl std::error::Error for DeleteTrackError {}
 
+/// Revalidate the caller, source rules, and track row while the source
+/// mutation guard is held.
+async fn validate_track_delete_state(
+    pool: &DatabasePool,
+    source: &crate::signals::library::LibrarySourceInfo,
+    user_id: &str,
+    track_id: &str,
+    master_key: &KeyBytes,
+) -> anyhow::Result<super::library_source::TrackDeleteTarget> {
+    let role = super::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+                "User {user_id} not found"
+            )))
+        })?;
+    if !super::library_source::can_access_source(
+        &source.owner_id,
+        user_id,
+        &role,
+        &source.access_rule,
+    ) {
+        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+            "User {user_id} does not have access to track {track_id}"
+        ))));
+    }
+    if source.rules.read_only {
+        return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(format!(
+            "Library source '{}' is read-only",
+            source.name
+        ))));
+    }
+    super::library_source::get_track_delete_target(pool, track_id, master_key)
+        .await?
+        .filter(|target| target.source.id == source.id)
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::NotFound(format!(
+                "Track {track_id} not found or has no source"
+            )))
+        })
+}
+
 /// Deletes a single track after verifying the requesting user can access its
 /// source. Physical deletion happens on the source itself , then the
 /// library row (and its related rows) are removed.
@@ -902,6 +944,9 @@ pub async fn delete_track(
         ))));
     }
 
+    let parser =
+        crate::libsources::get_parser(&initial_source.source_type, client.clone(), context);
+
     let mutation_guard =
         match super::library_source::guard_source_mutation(pool, &initial_source, master_key).await
         {
@@ -912,118 +957,88 @@ pub async fn delete_track(
             Err(e) => return Err(e.into()),
         };
     let mut source = mutation_guard.source().clone();
+    let mut target =
+        validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
+    let propagate = propagate && source.rules.propagate_deletes;
+
     let mut mutation_guard = Some(mutation_guard);
-    let mut target = super::library_source::get_track_delete_target(pool, track_id, master_key)
-        .await?
-        .filter(|target| target.source.id == source.id)
-        .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::NotFound(format!(
-                "Track {track_id} not found or has no source"
-            )))
-        })?;
-    let current_role = super::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-                "User {user_id} not found"
-            )))
-        })?;
-    if !super::library_source::can_access_source(
-        &source.owner_id,
-        user_id,
-        &current_role,
-        &source.access_rule,
-    ) {
-        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-            "User {user_id} does not have access to track {track_id}"
-        ))));
+    if propagate && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
+        let peer_source = source.clone();
+        let peer_file_path = target.file_path.clone();
+        drop(mutation_guard.take());
+
+        match peer_source.source_type.as_str() {
+            "tawai" => {
+                if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
+                    tawai
+                        .propagate_remote_delete(
+                            Some(track_id),
+                            Some(&peer_source.id),
+                            &peer_source.urls,
+                        )
+                        .await?;
+                }
+            }
+            "jellyfin" => {
+                let mut resolver = crate::libsources::SourceUrlResolver::new();
+                let url = resolver
+                    .resolve(&peer_source.urls, Some(client), Some(&peer_file_path))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to resolve source URL for remote delete: {e}")
+                    })?;
+                if let Some(parser) = parser.as_ref() {
+                    parser
+                        .delete(
+                            pool,
+                            &peer_file_path,
+                            Some(track_id),
+                            Some(&peer_source.id),
+                            &url,
+                            &peer_source.urls,
+                            true,
+                        )
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+
+        let guard = match super::library_source::guard_source_mutation(
+            pool,
+            &peer_source,
+            master_key,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
+                return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        source = guard.source().clone();
+        target = validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
+        mutation_guard = Some(guard);
     }
 
-    let parser = crate::libsources::get_parser(&source.source_type, client.clone(), context);
-    let propagate = propagate && source.rules.propagate_deletes;
+    let _mutation_guard = mutation_guard.expect("guard held for local mutation");
+
     if source.source_type == "local" && !propagate {
         delete_track_by_id_in_source(pool, track_id, &source.id).await?;
         return Ok(());
     }
-    if source.source_type == "tawai" && propagate {
-        drop(mutation_guard.take());
-        if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
-            tawai
-                .propagate_remote_delete(Some(track_id), Some(&source.id), &source.urls)
-                .await?;
-        }
-        mutation_guard = Some(
-            match super::library_source::guard_source_mutation(pool, &source, master_key).await {
-                Ok(guard) => guard,
-                Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
-                    return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
-                }
-                Err(e) => return Err(e.into()),
-            },
-        );
-        source = mutation_guard
-            .as_ref()
-            .expect("mutation guard reacquired")
-            .source()
-            .clone();
-        target = super::library_source::get_track_delete_target(pool, track_id, master_key)
-            .await?
-            .filter(|target| target.source.id == source.id)
-            .ok_or_else(|| {
-                anyhow::Error::new(DeleteTrackError::NotFound(format!(
-                    "Track {track_id} not found or has no source"
-                )))
-            })?;
-        let current_role = super::account::get_user_role(pool, user_id)
-            .await?
-            .ok_or_else(|| {
-                anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-                    "User {user_id} not found"
-                )))
-            })?;
-        if !super::library_source::can_access_source(
-            &source.owner_id,
-            user_id,
-            &current_role,
-            &source.access_rule,
-        ) {
-            return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-                "User {user_id} does not have access to track {track_id}"
-            ))));
-        }
-    }
 
     if let Some(parser) = parser {
-        let mut resolver = crate::libsources::SourceUrlResolver::new();
-        let (url, mirror_remote) = if source.source_type == "tawai" {
-            (String::new(), false)
-        } else {
-            match resolver
-                .resolve(&source.urls, Some(client), Some(&target.file_path))
-                .await
-            {
-                Ok(url) => (url, propagate),
-                Err(e) => {
-                    let mirrors_remote =
-                        propagate && matches!(source.source_type.as_str(), "jellyfin");
-                    if mirrors_remote {
-                        return Err(anyhow::anyhow!(
-                            "failed to resolve source URL for remote delete: {e}"
-                        ));
-                    }
-                    (String::new(), false)
-                }
-            }
-        };
         parser
             .delete(
                 pool,
                 &target.file_path,
                 Some(track_id),
                 Some(&source.id),
-                &url,
+                "",
                 &source.urls,
-                mirror_remote,
+                false,
             )
             .await?;
     }
