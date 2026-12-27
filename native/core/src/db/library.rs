@@ -932,6 +932,10 @@ pub async fn delete_track(
 
     let parser = crate::libsources::get_parser(&source.source_type, client.clone(), context);
     let propagate = propagate && source.rules.propagate_deletes;
+    if source.source_type == "local" && !propagate {
+        delete_track_by_id_in_source(pool, track_id, &source.id).await?;
+        return Ok(());
+    }
     if source.source_type == "tawai" && propagate {
         drop(mutation_guard.take());
         if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
