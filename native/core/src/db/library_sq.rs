@@ -1996,6 +1996,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_track_uses_path_updated_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let old_file = file_dir.path().join("old.wav");
+        let new_file = file_dir.path().join("renamed.wav");
+        std::fs::write(&old_file, b"audio").expect("write old file");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[file_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(old_file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-local",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::rename(&old_file, &new_file).expect("move file");
+        sqlx::query("UPDATE tracks SET file_path = ? WHERE id = 'track-local'")
+            .bind(new_file.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .expect("update track path");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        result.expect("delete must target the updated path");
+        assert!(!old_file.exists());
+        assert!(!new_file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_fails_when_track_disappears_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("track.wav");
+        std::fs::write(&file, b"audio").expect("write file");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[file_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-local",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("DELETE FROM tracks WHERE id = 'track-local'")
+            .execute(&pool)
+            .await
+            .expect("remove track");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("delete must not report success for a vanished track");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::NotFound(_))
+        ));
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
     async fn delete_track_local_source_without_propagation_keeps_file() {
         let (_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0x25u8; 32]);

@@ -860,16 +860,16 @@ pub async fn delete_track(
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> anyhow::Result<()> {
-    let target = super::library_source::get_track_delete_target(pool, track_id, master_key)
+    let initial_target = super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
         .ok_or_else(|| {
             anyhow::Error::new(DeleteTrackError::NotFound(format!(
                 "Track {track_id} not found or has no source"
             )))
         })?;
-    let source = target.source;
+    let initial_source = initial_target.source;
     if let Some(expected_source_id) = expected_source_id
-        && source.id != expected_source_id
+        && initial_source.id != expected_source_id
     {
         return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(
             format!("Track {track_id} not found in source {expected_source_id}"),
@@ -885,25 +885,26 @@ pub async fn delete_track(
         })?;
 
     if !super::library_source::can_access_source(
-        &source.owner_id,
+        &initial_source.owner_id,
         user_id,
         &role,
-        &source.access_rule,
+        &initial_source.access_rule,
     ) {
         return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
             "User {user_id} does not have access to track {track_id}"
         ))));
     }
 
-    if source.rules.read_only {
+    if initial_source.rules.read_only {
         return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(format!(
             "Library source '{}' is read-only",
-            source.name
+            initial_source.name
         ))));
     }
 
     let mutation_guard =
-        match super::library_source::guard_source_mutation(pool, &source, master_key).await {
+        match super::library_source::guard_source_mutation(pool, &initial_source, master_key).await
+        {
             Ok(guard) => guard,
             Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
                 return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
@@ -912,6 +913,14 @@ pub async fn delete_track(
         };
     let mut source = mutation_guard.source().clone();
     let mut mutation_guard = Some(mutation_guard);
+    let mut target = super::library_source::get_track_delete_target(pool, track_id, master_key)
+        .await?
+        .filter(|target| target.source.id == source.id)
+        .ok_or_else(|| {
+            anyhow::Error::new(DeleteTrackError::NotFound(format!(
+                "Track {track_id} not found or has no source"
+            )))
+        })?;
     let current_role = super::account::get_user_role(pool, user_id)
         .await?
         .ok_or_else(|| {
@@ -957,6 +966,14 @@ pub async fn delete_track(
             .expect("mutation guard reacquired")
             .source()
             .clone();
+        target = super::library_source::get_track_delete_target(pool, track_id, master_key)
+            .await?
+            .filter(|target| target.source.id == source.id)
+            .ok_or_else(|| {
+                anyhow::Error::new(DeleteTrackError::NotFound(format!(
+                    "Track {track_id} not found or has no source"
+                )))
+            })?;
         let current_role = super::account::get_user_role(pool, user_id)
             .await?
             .ok_or_else(|| {

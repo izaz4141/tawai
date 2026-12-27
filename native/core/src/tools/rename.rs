@@ -457,22 +457,30 @@ async fn apply_rename_row(
         anyhow::bail!("no access to source");
     }
 
+    let current = fetch_rename_track_by_id(pool, &row.track_id)
+        .await?
+        .filter(|current| current.source_id == fresh.id)
+        .ok_or_else(|| anyhow::anyhow!("no database record for track"))?;
+
     // The database record is authoritative for which file a track is, so a
     // request cannot move a file outside the caller's accessible sources.
-    let path = Path::new(&row.file_path);
+    let path = Path::new(&current.file_path);
     let mut resolver = SourceUrlResolver::new();
     let root = resolver
-        .resolve(&fresh.urls, None, Some(row.file_path.as_str()))
+        .resolve(&fresh.urls, None, Some(current.file_path.as_str()))
         .await?;
-    let tag = build_audio_tag(row);
+    let tag = build_audio_tag(&current);
     let new_path = move_file_into_source(path, &root, Some(pattern), &tag)?;
-    if let Err(e) =
-        crate::db::library::set_track_file_path(pool, &row.track_id, &new_path.to_string_lossy())
-            .await
+    if let Err(e) = crate::db::library::set_track_file_path(
+        pool,
+        &current.track_id,
+        &new_path.to_string_lossy(),
+    )
+    .await
     {
         crate::utils::logger::warn(&format!(
             "failed to persist new path for track {}: {e}",
-            row.track_id
+            current.track_id
         ));
     }
     Ok(new_path)
@@ -789,6 +797,18 @@ async fn fetch_rename_tracks_pg(
         .await?
     };
     Ok(rows.iter().map(rename_track_from_pg_row).collect())
+}
+
+async fn fetch_rename_track_by_id(
+    pool: &DatabasePool,
+    track_id: &str,
+) -> Result<Option<RenameTrackDb>> {
+    let ids = [track_id.to_string()];
+    let rows = match pool {
+        DatabasePool::Sqlite(p) => fetch_rename_tracks_by_ids_sq(p, &ids).await?,
+        DatabasePool::Postgres(p) => fetch_rename_tracks_by_ids_pg(p, &ids).await?,
+    };
+    Ok(rows.into_iter().next())
 }
 
 async fn fetch_rename_tracks_by_ids_sq(
