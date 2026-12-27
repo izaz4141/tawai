@@ -158,7 +158,7 @@ pub async fn apply_identification(
     client: &reqwest::Client,
     _context: Weak<AppContext>,
 ) -> Result<ApplyIdentificationOutcome> {
-    let (source, file_path, track, download_folder) =
+    let (source, file_path, download_folder) =
         if let Some(source_id) = params.target_source_id.as_deref() {
             let source = library_source::get_source_by_id(pool, source_id, master_key)
                 .await?
@@ -167,7 +167,7 @@ pub async fn apply_identification(
                 .file_path
                 .as_deref()
                 .ok_or_else(|| anyhow!("file_path is required for download-folder apply"))?;
-            (source, file_path.to_string(), None, true)
+            (source, file_path.to_string(), true)
         } else {
             let track = library::lookup_track(pool, &params.track_id)
                 .await?
@@ -176,7 +176,7 @@ pub async fn apply_identification(
                 library_source::get_source_info_by_track_id(pool, &params.track_id, master_key)
                     .await?
                     .ok_or_else(|| anyhow!("Library source for track not found"))?;
-            (source, track.file_path.clone(), Some(track), false)
+            (source, track.file_path.clone(), false)
         };
 
     if !library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule) {
@@ -218,7 +218,48 @@ pub async fn apply_identification(
             None
         };
 
-    let move_plan = resolve_move_plan(&source, Path::new(&file_path), None, global_pattern)
+    let mutation_guard =
+        match library_source::guard_source_mutation(pool, &source, master_key).await {
+            Ok(guard) => guard,
+            Err(e) => return Err(e.into()),
+        };
+    let source = mutation_guard.source();
+    let current_role = crate::db::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| anyhow!("User {user_id} not found"))?;
+    if !library_source::can_access_source(
+        &source.owner_id,
+        user_id,
+        &current_role,
+        &source.access_rule,
+    ) {
+        return Err(anyhow!("No access to the library source: {}", source.name));
+    }
+    if !source.rules.is_editable(&source.source_type) {
+        return Err(anyhow!(
+            "Cannot apply identification to non-editable source: {}",
+            source.source_type
+        ));
+    }
+
+    let (track, file_path) = if download_folder {
+        (None, file_path)
+    } else {
+        let track = library::lookup_track(pool, &params.track_id)
+            .await?
+            .ok_or_else(|| anyhow!("Track not found"))?;
+        let fresh_source =
+            library_source::get_source_info_by_track_id(pool, &params.track_id, master_key)
+                .await?
+                .ok_or_else(|| anyhow!("Library source for track not found"))?;
+        if fresh_source.id != source.id {
+            return Err(anyhow!("Track moved to a different library source"));
+        }
+        let file_path = track.file_path.clone();
+        (Some(track), file_path)
+    };
+
+    let move_plan = resolve_move_plan(source, Path::new(&file_path), None, global_pattern)
         .await
         .map_err(|e| anyhow!("No reachable source directory for '{}': {}", source.name, e))?;
 
@@ -400,30 +441,6 @@ pub async fn apply_identification(
         }
     }
 
-    let mutation_guard =
-        match library_source::guard_source_mutation(pool, &source, master_key).await {
-            Ok(guard) => guard,
-            Err(e) => return Err(e.into()),
-        };
-    let source = mutation_guard.source();
-    let current_role = crate::db::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| anyhow!("User {user_id} not found"))?;
-    if !library_source::can_access_source(
-        &source.owner_id,
-        user_id,
-        &current_role,
-        &source.access_rule,
-    ) {
-        return Err(anyhow!("No access to the library source: {}", source.name));
-    }
-    if !source.rules.is_editable(&source.source_type) {
-        return Err(anyhow!(
-            "Cannot apply identification to non-editable source: {}",
-            source.source_type
-        ));
-    }
-
     let file_path = PathBuf::from(&file_path);
     // The identify flow patches the on-disk tags but may carry explicit
     // artist/album-artist lists from the comparison sheet.
@@ -570,6 +587,8 @@ pub async fn apply_identification(
         )
         .await?;
     }
+
+    drop(mutation_guard);
 
     if let Some((conn, rt)) = &remote_backing {
         if mirror_apply_to_remote(client, conn, params, &rt.id).await {
