@@ -81,8 +81,10 @@ impl SourceMutationGuard {
 }
 
 /// Serialize a source mutation against `update_source`/`remove_source`, then
-/// verify the source still exists with the expected identity and is writable.
-pub async fn guard_source_mutation(
+/// verify the source still exists with the expected identity. Unlike
+/// [`guard_source_mutation`], this permits read-only sources so scans can
+/// insert and reconcile catalog rows without editing source files.
+pub async fn guard_source_identity(
     pool: &DatabasePool,
     expected: &LibrarySourceInfo,
     master_key: &KeyBytes,
@@ -106,16 +108,27 @@ pub async fn guard_source_mutation(
             expected.id
         )));
     }
-    if current.rules.read_only {
-        return Err(SourceMutationError::ReadOnly(format!(
-            "Library source '{}' is read-only",
-            current.name
-        )));
-    }
     Ok(SourceMutationGuard {
         _guard: guard,
         source: current,
     })
+}
+
+/// Serialize a source mutation against `update_source`/`remove_source`, then
+/// verify the source still exists with the expected identity and is writable.
+pub async fn guard_source_mutation(
+    pool: &DatabasePool,
+    expected: &LibrarySourceInfo,
+    master_key: &KeyBytes,
+) -> std::result::Result<SourceMutationGuard, SourceMutationError> {
+    let guard = guard_source_identity(pool, expected, master_key).await?;
+    if guard.source.rules.read_only {
+        return Err(SourceMutationError::ReadOnly(format!(
+            "Library source '{}' is read-only",
+            guard.source.name
+        )));
+    }
+    Ok(guard)
 }
 
 fn local_path_from_url(url: &str) -> Option<PathBuf> {
@@ -1200,6 +1213,36 @@ mod tests {
             guard_source_mutation(&pool, &current, &mk).await,
             Err(SourceMutationError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn guard_source_identity_allows_read_only_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music-read-only-scan-test".to_string()],
+            "Read only scan",
+            "local",
+            "all",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+
+        let guard = guard_source_identity(&pool, &source, &mk)
+            .await
+            .expect("read-only source identity guard");
+        assert!(guard.source().rules.read_only);
     }
 
     #[tokio::test]

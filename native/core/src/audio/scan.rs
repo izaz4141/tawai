@@ -741,36 +741,54 @@ pub async fn run_scan(
 
             scanned_count += 1;
 
-            // Replacement re-provision: drop the stale row by its federated id
-            // first, so the path stays unique and the old fingerprint can't
-            // veto the new copy.
-            if let Some(track_id) = entry.id.as_deref() {
-                if replace_ids_set.contains(track_id) {
-                    if let Err(e) = library::delete_track_by_id(pool, track_id).await {
-                        stream_log(
-                            &log_tx,
-                            "ERROR",
-                            format!(
-                                "Failed to remove replaced track '{}' before re-insert: {}",
-                                track_id, e
-                            ),
-                        );
+            let outcome = {
+                let _source_guard =
+                    match library_source::guard_source_identity(pool, &source, master_key).await {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            stream_log(
+                                &log_tx,
+                                "WARN",
+                                format!(
+                                    "Skipping insert for replaced or removed source '{}': {}",
+                                    source.name, e
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+
+                // Replacement re-provision: drop the stale row by its federated id
+                // first, so the path stays unique and the old fingerprint can't
+                // veto the new copy.
+                if let Some(track_id) = entry.id.as_deref() {
+                    if replace_ids_set.contains(track_id) {
+                        if let Err(e) = library::delete_track_by_id(pool, track_id).await {
+                            stream_log(
+                                &log_tx,
+                                "ERROR",
+                                format!(
+                                    "Failed to remove replaced track '{}' before re-insert: {}",
+                                    track_id, e
+                                ),
+                            );
+                        }
                     }
                 }
-            }
 
-            let outcome = insert_track_to_db(
-                pool,
-                &track,
-                entry.id.as_deref(),
-                &source.id,
-                force,
-                &mut stale_fp_to_track,
-                &mut total_new,
-                &mut total_duplicates,
-                &log_tx,
-            )
-            .await;
+                insert_track_to_db(
+                    pool,
+                    &track,
+                    entry.id.as_deref(),
+                    &source.id,
+                    force,
+                    &mut stale_fp_to_track,
+                    &mut total_new,
+                    &mut total_duplicates,
+                    &log_tx,
+                )
+                .await
+            };
 
             match &outcome {
                 InsertOutcome::Inserted { album_id, .. } => {
