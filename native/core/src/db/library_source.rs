@@ -126,15 +126,14 @@ fn local_path_from_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn source_local_root(source: &LibrarySourceInfo) -> Option<PathBuf> {
+fn source_local_roots(source: &LibrarySourceInfo) -> Vec<PathBuf> {
     match source.source_type.as_str() {
-        "local" => source.urls.iter().find_map(|url| local_path_from_url(url)),
-        "tawai" => source
+        "local" | "tawai" => source
             .urls
             .iter()
-            .find(|url| !url.starts_with("tawai://"))
-            .and_then(|url| local_path_from_url(url)),
-        _ => None,
+            .filter_map(|url| local_path_from_url(url))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -207,13 +206,11 @@ async fn resolve_tag_write_target_inner(
     let mut matched_source: Option<LibrarySourceInfo> = None;
     let mut fallback_source: Option<LibrarySourceInfo> = None;
     for source in list_all_sources(pool, master_key).await? {
-        let Some(root) = source_local_root(&source) else {
-            continue;
-        };
-        let Ok(root_canonical) = std::fs::canonicalize(&root) else {
-            continue;
-        };
-        if !canonical_path.starts_with(&root_canonical) {
+        let roots: Vec<PathBuf> = source_local_roots(&source)
+            .into_iter()
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .collect();
+        if !roots.iter().any(|root| canonical_path.starts_with(root)) {
             continue;
         }
         if let Some((user_id, role)) = viewer
@@ -944,6 +941,91 @@ mod tests {
             .expect("resolve standalone");
         assert!(target.track_id.is_none());
         assert!(target.source.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_write_target_checks_every_local_root() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let mounted = root_dir.path().join("mounted");
+        std::fs::create_dir_all(&mounted).expect("mounted dir");
+        let missing = root_dir.path().join("missing");
+        let file = mounted.join("track.flac");
+        std::fs::write(&file, b"audio").expect("write track");
+
+        add_source(
+            &pool,
+            "owner-1",
+            &[
+                missing.to_string_lossy().to_string(),
+                mounted.to_string_lossy().to_string(),
+            ],
+            "Read only",
+            "local",
+            "all",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add source");
+
+        let target = resolve_tag_write_target(&pool, &file, &mk)
+            .await
+            .expect("resolve");
+        let source = target.source.expect("source");
+        assert!(source.rules.read_only);
+
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+        let outside = outside_dir.path().join("standalone.flac");
+        std::fs::write(&outside, b"audio").expect("write standalone");
+        let target = resolve_tag_write_target(&pool, &outside, &mk)
+            .await
+            .expect("resolve outside");
+        assert!(target.source.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_write_target_checks_every_tawai_local_root() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let first = root_dir.path().join("first");
+        let second = root_dir.path().join("second");
+        std::fs::create_dir_all(&first).expect("first dir");
+        std::fs::create_dir_all(&second).expect("second dir");
+        let file = second.join("track.flac");
+        std::fs::write(&file, b"audio").expect("write track");
+
+        add_source(
+            &pool,
+            "owner-1",
+            &[
+                "tawai://host:8080?source_id=shared&scheme=http".to_string(),
+                first.to_string_lossy().to_string(),
+                second.to_string_lossy().to_string(),
+            ],
+            "Tawai",
+            "tawai",
+            "all",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("tawai")
+            },
+            &mk,
+        )
+        .await
+        .expect("add source");
+
+        let target = resolve_tag_write_target(&pool, &file, &mk)
+            .await
+            .expect("resolve");
+        let source = target.source.expect("source");
+        assert_eq!(source.source_type, "tawai");
+        assert!(source.rules.read_only);
     }
 
     #[tokio::test]
