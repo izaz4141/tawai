@@ -84,6 +84,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
 
   _AccessMode _accessMode = _AccessMode.all;
   final Set<String> _selectedUserIds = {};
+  final Set<String> _ruleUserIds = {};
   bool _accessTouched = false;
   List<UserListItem> _users = [];
   bool _usersLoading = false;
@@ -129,6 +130,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
       final parsed = _parseAccessRule(source.accessRule);
       _accessMode = parsed.mode;
       _selectedUserIds.addAll(parsed.userIds);
+      _ruleUserIds.addAll(parsed.userIds);
     }
 
     _urlCtrl = TextEditingController();
@@ -602,7 +604,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
           : user.username;
       options.add((id: user.id, label: label.isNotEmpty ? label : user.id));
     }
-    for (final selected in _selectedUserIds) {
+    for (final selected in _ruleUserIds) {
       if (selected.isNotEmpty && seen.add(selected)) {
         options.add((id: selected, label: selected));
       }
@@ -1014,7 +1016,7 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
                       ),
                   ],
                 ),
-              if (_usersLoaded && _users.isEmpty && _selectedUserIds.isEmpty)
+              if (_usersLoaded && _users.isEmpty && _ruleUserIds.isEmpty)
                 Padding(
                   padding: EdgeInsets.only(
                     top: AppTheme.spaceXS * AppTheme.spaceScale(context),
