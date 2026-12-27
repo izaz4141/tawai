@@ -363,6 +363,10 @@ pub struct WriteFileTagsRequest {
     pub cover: Option<Vec<u8>>,
     #[serde(default)]
     pub clear_cover: bool,
+    /// Set when forwarding an edit from another Tawai peer so the receiving
+    /// side does not mirror the edit back and form a loop.
+    #[serde(default)]
+    pub skip_mirror: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

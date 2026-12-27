@@ -143,7 +143,7 @@ pub async fn handle_write_file_tags(
                 .into_response();
         }
     }
-    let _source_guard = if let Some(source) = target.source.as_ref() {
+    let source_guard = if let Some(source) = target.source.as_ref() {
         match library_source::guard_source_mutation(db.pool(), source, &mk).await {
             Ok(guard) => {
                 let fresh = guard.source().clone();
@@ -266,22 +266,6 @@ pub async fn handle_write_file_tags(
         audio::tags::TagWritePolicy::replace(body.clear_cover),
     ) {
         Ok(()) => {
-            // Mirror the edit to the authorized remote tawai source (best-effort).
-            if let (Some(source), Some(track_id)) =
-                (target.source.as_ref(), target.track_id.as_deref())
-            {
-                if let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
-                    source,
-                    track_id,
-                    &tag,
-                    body.clear_cover,
-                    state.context.client(),
-                )
-                .await
-                {
-                    tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
-                }
-            }
             // Reflect the edit in this library's row so it does not wait for a
             // rescan. Best-effort: the write already succeeded.
             let track_id = target.track_id.as_deref();
@@ -350,6 +334,22 @@ pub async fn handle_write_file_tags(
                     "failed to compute file_hash after tag write for {}",
                     path.display()
                 ));
+            }
+            drop(source_guard);
+            // Mirror the edit to the authorized remote tawai source (best-effort).
+            if !body.skip_mirror
+                && let (Some(source), Some(track_id)) =
+                    (target.source.as_ref(), target.track_id.as_deref())
+                && let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
+                    source,
+                    track_id,
+                    &tag,
+                    body.clear_cover,
+                    state.context.client(),
+                )
+                .await
+            {
+                tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
             }
             Json(WriteFileTagsResponse {
                 id: body.id,

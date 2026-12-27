@@ -308,18 +308,15 @@ pub async fn import_into_source(
         anyhow::bail!("no access to library source '{}'", source.name);
     }
 
-    let suffix = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-    let temp_file = tempfile::Builder::new()
+    let staged_name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("import.mp3");
+    let staging_dir = tempfile::Builder::new()
         .prefix("tawai-import-")
-        .suffix(&suffix)
-        .tempfile_in(std::env::temp_dir())?;
-    let _temp_guard = temp_file.into_temp_path();
-    let temp_path = _temp_guard.to_path_buf();
+        .tempdir_in(std::env::temp_dir())?;
+    let temp_path = staging_dir.path().join(staged_name);
     tokio::fs::write(&temp_path, file_bytes).await?;
 
     let (tag, _, _, _) = match crate::audio::tags::read_audio_tags(&temp_path) {
@@ -499,6 +496,25 @@ static REMOTE_FAIL_CACHE: LazyLock<Mutex<HashMap<String, FailEntry>>> =
 
 static REACH_CACHE: LazyLock<Mutex<HashMap<String, ReachEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static SOURCE_DELETE_EPOCHS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn source_delete_epoch(source_id: &str) -> u64 {
+    SOURCE_DELETE_EPOCHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(source_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_source_delete_epoch(source_id: &str) {
+    let mut epochs = SOURCE_DELETE_EPOCHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *epochs.entry(source_id.to_string()).or_insert(0) += 1;
+}
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -707,6 +723,7 @@ impl Drop for StagedDownload {
     }
 }
 
+#[derive(Debug)]
 enum CommitStagedOutcome {
     Committed,
     ReadOnly,
@@ -716,12 +733,21 @@ async fn commit_staged_download(
     policy: Option<&SourceScanPolicy<'_>>,
     staged: &mut StagedDownload,
     dest: &Path,
+    expected_delete_epoch: Option<u64>,
 ) -> Result<CommitStagedOutcome> {
     if let Some(policy) = policy {
         match library_source::guard_source_mutation(policy.pool, policy.source, policy.master_key)
             .await
         {
             Ok(_guard) => {
+                if let Some(expected) = expected_delete_epoch
+                    && source_delete_epoch(&policy.source.id) != expected
+                {
+                    anyhow::bail!(
+                        "tawai source '{}' changed during download; discarding staged file",
+                        policy.source.name
+                    );
+                }
                 tokio::fs::rename(staged.path(), dest).await?;
                 staged.mark_committed();
                 Ok(CommitStagedOutcome::Committed)
@@ -1206,6 +1232,7 @@ impl TawaiParser {
         log_tx: &Option<LogSender>,
     ) -> Result<ParsedTrack> {
         let dest = Path::new(file_path);
+        let expected_delete_epoch = policy.map(|p| source_delete_epoch(&p.source.id));
         if read_only {
             if !dest.is_file() {
                 anyhow::bail!("tawai read-only scan has no local backup at {file_path}");
@@ -1225,7 +1252,14 @@ impl TawaiParser {
                     if !dest.is_file() {
                         let mut staged = StagedDownload::new(dest);
                         download_track(&self.client, &conn, &rt, staged.path(), log_tx).await?;
-                        match commit_staged_download(policy, &mut staged, dest).await? {
+                        match commit_staged_download(
+                            policy,
+                            &mut staged,
+                            dest,
+                            expected_delete_epoch,
+                        )
+                        .await?
+                        {
                             CommitStagedOutcome::Committed => {}
                             CommitStagedOutcome::ReadOnly => {
                                 return scan_after_read_only_refusal(dest).await;
@@ -1261,7 +1295,9 @@ impl TawaiParser {
                     if !staged_hash.eq_ignore_ascii_case(remote_hash) {
                         continue;
                     }
-                    match commit_staged_download(policy, &mut staged, dest).await? {
+                    match commit_staged_download(policy, &mut staged, dest, expected_delete_epoch)
+                        .await?
+                    {
                         CommitStagedOutcome::Committed => {
                             return Ok(tawai_track_to_parsed(&rt, dest, &staged_hash));
                         }
@@ -1426,6 +1462,32 @@ async fn delete_track_from_peer(
 }
 
 impl TawaiParser {
+    /// Propagate a track deletion to every configured peer that still lists it.
+    pub async fn propagate_remote_delete(
+        &self,
+        track_id: Option<&str>,
+        source_id: Option<&str>,
+        urls: &[String],
+    ) -> Result<()> {
+        let track_id = track_id.context("tawai remote delete requires track id")?;
+        let expected_source_id = source_id.context("tawai remote delete requires source id")?;
+        let peers = configured_tawai_delete_peers(urls, expected_source_id)?;
+        let mut holders = Vec::new();
+        for peer in &peers {
+            if fetch_peer_has_track(&self.client, peer, track_id).await? {
+                holders.push(peer);
+            }
+        }
+        for peer in holders {
+            delete_track_from_peer(&self.client, peer, track_id).await?;
+            invalidate_remote_track_caches(peer);
+        }
+        for peer in &peers {
+            invalidate_remote_track_caches(peer);
+        }
+        Ok(())
+    }
+
     /// Delete the local backup, mirroring to the remote when `mirror_remote`
     /// is set.
     pub async fn delete(
@@ -1439,29 +1501,21 @@ impl TawaiParser {
         mirror_remote: bool,
     ) -> Result<()> {
         if mirror_remote {
-            let track_id = track_id.context("tawai remote delete requires track id")?;
-            let expected_source_id = source_id.context("tawai remote delete requires source id")?;
-            let peers = configured_tawai_delete_peers(urls, expected_source_id)?;
-            let mut holders = Vec::new();
-            for peer in &peers {
-                if fetch_peer_has_track(&self.client, peer, track_id).await? {
-                    holders.push(peer);
-                }
-            }
-            for peer in holders {
-                delete_track_from_peer(&self.client, peer, track_id).await?;
-                invalidate_remote_track_caches(peer);
-            }
-            for peer in &peers {
-                invalidate_remote_track_caches(peer);
-            }
+            self.propagate_remote_delete(track_id, source_id, urls)
+                .await?;
         }
 
-        match std::fs::remove_file(file_path) {
+        let result = match std::fs::remove_file(file_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
+        };
+        if result.is_ok()
+            && let Some(source_id) = source_id
+        {
+            bump_source_delete_epoch(source_id);
         }
+        result
     }
 }
 
@@ -1512,6 +1566,7 @@ pub async fn mirror_tag_write(
         "lyrics": tag.lyrics,
         "cover": tag.cover,
         "clear_cover": clear_cover,
+        "skip_mirror": true,
     });
     let url = format!("{}/api/tawai/library/identify/tags/write", conn.http_base);
     let resp = client
@@ -2396,6 +2451,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_preserves_filename_for_missing_title_fallback() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x45u8; 32]);
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let source = crate::db::library_source::get_source_by_id(
+            &pool,
+            &crate::db::library_source::add_source(
+                &pool,
+                "owner-1",
+                &[root_dir.path().to_string_lossy().to_string()],
+                "Local",
+                "local",
+                "all",
+                &crate::libsources::rule::SourceRules::defaults_for("local"),
+                &mk,
+            )
+            .await
+            .expect("add source"),
+            &mk,
+        )
+        .await
+        .expect("lookup source")
+        .expect("source");
+        let stem = format!("Imported Song Title {}", std::process::id());
+        let filename = format!("{stem}.wav");
+
+        let final_path = super::import_into_source(
+            &pool,
+            &source,
+            &wav_bytes(1),
+            &filename,
+            "owner-1",
+            "owner",
+            &reqwest::Client::new(),
+            &mk,
+            Weak::new(),
+        )
+        .await
+        .expect("import");
+
+        assert!(final_path.contains(&stem), "final path was {final_path}");
+        assert!(std::path::Path::new(&final_path).is_file());
+    }
+
+    #[tokio::test]
     async fn staged_download_commit_refuses_read_only_toggle() {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
@@ -2447,7 +2547,7 @@ mod tests {
             source: &source,
         };
 
-        let outcome = commit_staged_download(Some(&policy), &mut staged, &dest)
+        let outcome = commit_staged_download(Some(&policy), &mut staged, &dest, None)
             .await
             .expect("commit check");
         assert!(matches!(outcome, CommitStagedOutcome::ReadOnly));
@@ -2495,7 +2595,7 @@ mod tests {
             source: &source,
         };
 
-        let result = commit_staged_download(Some(&policy), &mut staged, &dest).await;
+        let result = commit_staged_download(Some(&policy), &mut staged, &dest, None).await;
         let err = match result {
             Ok(_) => panic!("commit must reject a removed source"),
             Err(err) => err,
@@ -2504,6 +2604,51 @@ mod tests {
             err.downcast_ref::<library_source::SourceMutationError>(),
             Some(library_source::SourceMutationError::NotFound(_))
         ));
+        drop(staged);
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"original-backup");
+        assert!(!temp_path.exists(), "staged download must be removed");
+    }
+
+    #[tokio::test]
+    async fn staged_download_commit_rejects_delete_epoch_advance() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0xACu8; 32]);
+        let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
+        let id = crate::db::library_source::add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let epoch = source_delete_epoch(&source.id);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let dest = dir.path().join("track.wav");
+        std::fs::write(&dest, b"original-backup").expect("write backup");
+        let mut staged = StagedDownload::new(&dest);
+        std::fs::write(staged.path(), b"staged-download").expect("write staged");
+        let temp_path = staged.path().to_path_buf();
+        bump_source_delete_epoch(&source.id);
+        let policy = SourceScanPolicy {
+            pool: &pool,
+            master_key: &mk,
+            source: &source,
+        };
+
+        let err = commit_staged_download(Some(&policy), &mut staged, &dest, Some(epoch))
+            .await
+            .expect_err("stale staged download must be rejected");
+        assert!(err.to_string().contains("changed during download"));
         drop(staged);
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"original-backup");
         assert!(!temp_path.exists(), "staged download must be removed");

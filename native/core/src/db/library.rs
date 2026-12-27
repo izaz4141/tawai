@@ -910,7 +910,8 @@ pub async fn delete_track(
             }
             Err(e) => return Err(e.into()),
         };
-    let source = mutation_guard.source();
+    let mut source = mutation_guard.source().clone();
+    let mut mutation_guard = Some(mutation_guard);
     let current_role = super::account::get_user_role(pool, user_id)
         .await?
         .ok_or_else(|| {
@@ -929,13 +930,52 @@ pub async fn delete_track(
         ))));
     }
 
-    if let Some(parser) =
-        crate::libsources::get_parser(&source.source_type, client.clone(), context)
-    {
+    let parser = crate::libsources::get_parser(&source.source_type, client.clone(), context);
+    let propagate = propagate && source.rules.propagate_deletes;
+    if source.source_type == "tawai" && propagate {
+        drop(mutation_guard.take());
+        if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
+            tawai
+                .propagate_remote_delete(Some(track_id), Some(&source.id), &source.urls)
+                .await?;
+        }
+        mutation_guard = Some(
+            match super::library_source::guard_source_mutation(pool, &source, master_key).await {
+                Ok(guard) => guard,
+                Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
+                    return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
+                }
+                Err(e) => return Err(e.into()),
+            },
+        );
+        source = mutation_guard
+            .as_ref()
+            .expect("mutation guard reacquired")
+            .source()
+            .clone();
+        let current_role = super::account::get_user_role(pool, user_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+                    "User {user_id} not found"
+                )))
+            })?;
+        if !super::library_source::can_access_source(
+            &source.owner_id,
+            user_id,
+            &current_role,
+            &source.access_rule,
+        ) {
+            return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
+                "User {user_id} does not have access to track {track_id}"
+            ))));
+        }
+    }
+
+    if let Some(parser) = parser {
         let mut resolver = crate::libsources::SourceUrlResolver::new();
-        let propagate = propagate && source.rules.propagate_deletes;
         let (url, mirror_remote) = if source.source_type == "tawai" {
-            (String::new(), propagate)
+            (String::new(), false)
         } else {
             match resolver
                 .resolve(&source.urls, Some(client), Some(&target.file_path))
