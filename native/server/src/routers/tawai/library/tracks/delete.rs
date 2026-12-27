@@ -13,6 +13,7 @@ use crate::utils::server::SharedState;
 #[derive(Deserialize)]
 pub struct DeleteTrackQuery {
     source_id: Option<String>,
+    propagate: Option<bool>,
 }
 
 #[utoipa::path(
@@ -49,6 +50,7 @@ pub async fn handle_delete_track(
         &user_id,
         &id,
         query.source_id.as_deref(),
+        query.propagate.unwrap_or(true),
         &mk,
         Arc::downgrade(&state.context),
     )

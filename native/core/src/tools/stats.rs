@@ -197,7 +197,7 @@ async fn get_library_stats_sq(pool: &SqlitePool, naming_pattern: &str) -> Result
     let naming_conformity_pct = if !naming_pattern.is_empty() && total_tracks > 0 {
         let pattern = naming_pattern;
         let rows = sqlx::query(
-            r#"SELECT t.id AS track_id, t.file_path, t.title,
+            r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
                       COALESCE(ar.name, '') AS artist_name,
                       COALESCE(aa.name, '') AS album_artist,
                       COALESCE(a.title, '') AS album_title,
@@ -593,7 +593,7 @@ async fn get_library_stats_pg(pool: &sqlx::PgPool, naming_pattern: &str) -> Resu
     let naming_conformity_pct = if !naming_pattern.is_empty() && total_tracks > 0 {
         let pattern = naming_pattern;
         let rows = sqlx::query(
-            r#"SELECT t.id AS track_id, t.file_path, t.title,
+            r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
                       COALESCE(ar.name, '') AS artist_name,
                       COALESCE(aa.name, '') AS album_artist,
                       COALESCE(a.title, '') AS album_title,

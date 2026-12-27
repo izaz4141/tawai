@@ -1905,6 +1905,7 @@ mod tests {
             "owner-1",
             "track-1",
             Some("other-source"),
+            true,
             &mk,
             std::sync::Weak::new(),
         )
@@ -1944,6 +1945,7 @@ mod tests {
             "owner-1",
             "track-1",
             None,
+            true,
             &mk,
             std::sync::Weak::new(),
         )
@@ -2032,6 +2034,7 @@ mod tests {
                 "owner-1",
                 "track-tawai",
                 Some(&delete_source_id),
+                true,
                 &delete_mk,
                 std::sync::Weak::new(),
             )
@@ -2054,6 +2057,56 @@ mod tests {
         assert!(!file.exists());
         let exists: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-tawai'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_terminal_request_does_not_propagate() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x24u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &["tawai://127.0.0.1:1@secret?source_id=shared&scheme=http".to_string()],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-terminal', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-terminal",
+            Some(&source_id),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("terminal delete must not contact peer");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-terminal'")
                 .fetch_one(&pool)
                 .await
                 .expect("track count");
@@ -2096,6 +2149,7 @@ mod tests {
                 "user-2",
                 "track-shared",
                 Some("src-shared"),
+                true,
                 &delete_mk,
                 std::sync::Weak::new(),
             )

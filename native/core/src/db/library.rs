@@ -856,6 +856,7 @@ pub async fn delete_track(
     user_id: &str,
     track_id: &str,
     expected_source_id: Option<&str>,
+    propagate: bool,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> anyhow::Result<()> {
@@ -932,17 +933,18 @@ pub async fn delete_track(
         crate::libsources::get_parser(&source.source_type, client.clone(), context)
     {
         let mut resolver = crate::libsources::SourceUrlResolver::new();
+        let propagate = propagate && source.rules.propagate_deletes;
         let (url, mirror_remote) = if source.source_type == "tawai" {
-            (String::new(), source.rules.propagate_deletes)
+            (String::new(), propagate)
         } else {
             match resolver
                 .resolve(&source.urls, Some(client), Some(&target.file_path))
                 .await
             {
-                Ok(url) => (url, source.rules.propagate_deletes),
+                Ok(url) => (url, propagate),
                 Err(e) => {
-                    let mirrors_remote = source.rules.propagate_deletes
-                        && matches!(source.source_type.as_str(), "jellyfin");
+                    let mirrors_remote =
+                        propagate && matches!(source.source_type.as_str(), "jellyfin");
                     if mirrors_remote {
                         return Err(anyhow::anyhow!(
                             "failed to resolve source URL for remote delete: {e}"

@@ -308,12 +308,18 @@ pub async fn import_into_source(
         anyhow::bail!("no access to library source '{}'", source.name);
     }
 
-    let temp_name = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("import.mp3");
-    let temp_path = std::env::temp_dir().join(temp_name);
+    let suffix = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let temp_file = tempfile::Builder::new()
+        .prefix("tawai-import-")
+        .suffix(&suffix)
+        .tempfile_in(std::env::temp_dir())?;
+    let _temp_guard = temp_file.into_temp_path();
+    let temp_path = _temp_guard.to_path_buf();
     tokio::fs::write(&temp_path, file_bytes).await?;
 
     let (tag, _, _, _) = match crate::audio::tags::read_audio_tags(&temp_path) {
@@ -671,10 +677,9 @@ struct StagedDownload {
 
 impl StagedDownload {
     fn new(dest: &Path) -> Self {
-        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("track");
         let sequence = STAGED_DOWNLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = dest.with_file_name(format!(
-            ".{name}.{}.{}.tawai-part",
+            ".tawai-{}-{}.tawai-part",
             std::process::id(),
             sequence
         ));
@@ -1378,7 +1383,7 @@ async fn delete_track_from_peer(
     let delete_url = format!("{}/api/tawai/library/tracks/{}", peer.http_base, track_id);
     let resp = client
         .delete(&delete_url)
-        .query(&[("source_id", source_id)])
+        .query(&[("source_id", source_id), ("propagate", "false")])
         .header("X-API-Key", &peer.api_key)
         .send()
         .await
@@ -2076,11 +2081,9 @@ mod tests {
                 .iter()
                 .any(|r| { r == "GET /api/tawai/library/tracks/by-source/shared" })
         );
-        assert!(
-            holder_requests
-                .iter()
-                .any(|r| { r == "DELETE /api/tawai/library/tracks/track-1?source_id=shared" })
-        );
+        assert!(holder_requests.iter().any(|r| {
+            r == "DELETE /api/tawai/library/tracks/track-1?source_id=shared&propagate=false"
+        }));
         let other_requests = other.requests.lock().unwrap().clone();
         assert!(other_requests.iter().any(|r| r.starts_with("GET ")));
         assert!(!other_requests.iter().any(|r| r.starts_with("DELETE ")));
@@ -2313,6 +2316,83 @@ mod tests {
         assert!(err.to_string().contains("delete targets source 'shared'"));
         assert!(backup.exists());
         assert!(peer.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staged_download_uses_short_unique_name_in_destination_dir() {
+        let dir = tempfile::tempdir().expect("dir");
+        let long_name = format!("{}.mp3", "x".repeat(240));
+        let dest = dir.path().join(long_name);
+        let first = StagedDownload::new(&dest);
+        let second = StagedDownload::new(&dest);
+
+        assert_ne!(first.path(), second.path());
+        for staged in [&first, &second] {
+            assert_eq!(staged.path().parent(), Some(dir.path()));
+            let name = staged
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("staged file name");
+            assert!(name.len() <= 64, "staging name too long: {name}");
+            assert!(!name.contains(&"x".repeat(16)));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_import_preserves_other_temp_file() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x44u8; 32]);
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let source = crate::db::library_source::get_source_by_id(
+            &pool,
+            &crate::db::library_source::add_source(
+                &pool,
+                "owner-1",
+                &[root_dir.path().to_string_lossy().to_string()],
+                "Local",
+                "local",
+                "all",
+                &crate::libsources::rule::SourceRules::defaults_for("local"),
+                &mk,
+            )
+            .await
+            .expect("add source"),
+            &mk,
+        )
+        .await
+        .expect("lookup source")
+        .expect("source");
+        let filename = format!(
+            "tawai-import-collision-{}-{}.mp3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let other_upload = std::env::temp_dir().join(&filename);
+        std::fs::write(&other_upload, b"in-flight upload").expect("write other upload");
+
+        let result = super::import_into_source(
+            &pool,
+            &source,
+            b"not audio",
+            &filename,
+            "owner-1",
+            "owner",
+            &reqwest::Client::new(),
+            &mk,
+            Weak::new(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&other_upload).expect("other upload must remain"),
+            b"in-flight upload"
+        );
+        let _ = std::fs::remove_file(&other_upload);
     }
 
     #[tokio::test]
