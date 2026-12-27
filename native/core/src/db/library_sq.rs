@@ -2557,8 +2557,10 @@ mod tests {
         let err = result.expect_err("read-only transition must reject local delete");
         assert!(matches!(
             err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::ReadOnly(_))
+            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
         ));
+        assert!(err.to_string().contains("Partial deletion"));
+        assert!(err.to_string().contains("read-only"));
         assert!(file.exists());
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
             .fetch_one(&pool)

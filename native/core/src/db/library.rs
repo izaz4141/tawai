@@ -823,6 +823,7 @@ pub enum DeleteTrackError {
     Forbidden(String),
     ReadOnly(String),
     SourceConflict(String),
+    PartialDeletion(String),
 }
 
 impl std::fmt::Display for DeleteTrackError {
@@ -831,12 +832,24 @@ impl std::fmt::Display for DeleteTrackError {
             Self::NotFound(message)
             | Self::Forbidden(message)
             | Self::ReadOnly(message)
-            | Self::SourceConflict(message) => write!(f, "{message}"),
+            | Self::SourceConflict(message)
+            | Self::PartialDeletion(message) => write!(f, "{message}"),
         }
     }
 }
 
 impl std::error::Error for DeleteTrackError {}
+
+fn partial_deletion_error(
+    track_id: &str,
+    source: &crate::signals::library::LibrarySourceInfo,
+    cause: impl std::fmt::Display,
+) -> anyhow::Error {
+    anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+        "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but local cleanup failed: {cause}",
+        source.name
+    )))
+}
 
 /// Revalidate the caller, source rules, and track row while the source
 /// mutation guard is held.
@@ -962,6 +975,7 @@ pub async fn delete_track(
     let propagate = propagate && source.rules.propagate_deletes;
 
     let mut mutation_guard = Some(mutation_guard);
+    let mut remote_deleted = false;
     if propagate && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
         let peer_source = source.clone();
         let peer_file_path = target.file_path.clone();
@@ -977,6 +991,7 @@ pub async fn delete_track(
                             &peer_source.urls,
                         )
                         .await?;
+                    remote_deleted = true;
                 }
             }
             "jellyfin" => {
@@ -999,6 +1014,7 @@ pub async fn delete_track(
                             true,
                         )
                         .await?;
+                    remote_deleted = true;
                 }
             }
             _ => {}
@@ -1013,37 +1029,64 @@ pub async fn delete_track(
         {
             Ok(guard) => guard,
             Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
+                if remote_deleted {
+                    return Err(partial_deletion_error(track_id, &peer_source, message));
+                }
                 return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                if remote_deleted {
+                    return Err(partial_deletion_error(track_id, &peer_source, e));
+                }
+                return Err(e.into());
+            }
         };
         source = guard.source().clone();
-        target = validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
+        target =
+            match validate_track_delete_state(pool, &source, user_id, track_id, master_key).await {
+                Ok(target) => target,
+                Err(e) => {
+                    if remote_deleted {
+                        return Err(partial_deletion_error(track_id, &source, e));
+                    }
+                    return Err(e);
+                }
+            };
         mutation_guard = Some(guard);
     }
 
     let _mutation_guard = mutation_guard.expect("guard held for local mutation");
 
-    if source.source_type == "local" && !propagate {
+    let local_result: anyhow::Result<()> = async {
+        if source.source_type == "local" && !propagate {
+            delete_track_by_id_in_source(pool, track_id, &source.id).await?;
+            return Ok(());
+        }
+
+        if let Some(parser) = parser {
+            parser
+                .delete(
+                    pool,
+                    &target.file_path,
+                    Some(track_id),
+                    Some(&source.id),
+                    "",
+                    &source.urls,
+                    false,
+                )
+                .await?;
+        }
+
         delete_track_by_id_in_source(pool, track_id, &source.id).await?;
-        return Ok(());
+        Ok(())
     }
-
-    if let Some(parser) = parser {
-        parser
-            .delete(
-                pool,
-                &target.file_path,
-                Some(track_id),
-                Some(&source.id),
-                "",
-                &source.urls,
-                false,
-            )
-            .await?;
+    .await;
+    if let Err(e) = local_result {
+        if remote_deleted {
+            return Err(partial_deletion_error(track_id, &source, e));
+        }
+        return Err(e);
     }
-
-    delete_track_by_id_in_source(pool, track_id, &source.id).await?;
     Ok(())
 }
 

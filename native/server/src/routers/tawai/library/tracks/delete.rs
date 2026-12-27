@@ -72,6 +72,9 @@ pub async fn handle_delete_track(
                 Some(library::DeleteTrackError::SourceConflict(_)) => {
                     (StatusCode::CONFLICT, "source_mismatch")
                 }
+                Some(library::DeleteTrackError::PartialDeletion(_)) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "partial_deletion")
+                }
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             };
             let message = e.to_string();
