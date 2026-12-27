@@ -283,39 +283,40 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
         let db = context.db().await;
-        let (track, rules, history_id) = match library::lookup_track_with_rules_and_record_playback(
-            db.pool(),
-            &msg.user_id,
-            &msg.track_id,
-            &msg.source,
-        )
-        .await
-        {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                logger::error(&format!(
-                    "load playback track failed: track {} not found",
-                    msg.track_id
-                ));
-                ReportPlaybackResponse {
-                    id: msg.id,
-                    success: false,
+        let (track, rules, source_type, history_id) =
+            match library::lookup_track_with_rules_and_record_playback(
+                db.pool(),
+                &msg.user_id,
+                &msg.track_id,
+                &msg.source,
+            )
+            .await
+            {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => {
+                    logger::error(&format!(
+                        "load playback track failed: track {} not found",
+                        msg.track_id
+                    ));
+                    ReportPlaybackResponse {
+                        id: msg.id,
+                        success: false,
+                    }
+                    .send_signal_to_dart();
+                    continue;
                 }
-                .send_signal_to_dart();
-                continue;
-            }
-            Err(e) => {
-                logger::error(&format!("load playback track failed: {}", e));
-                ReportPlaybackResponse {
-                    id: msg.id,
-                    success: false,
+                Err(e) => {
+                    logger::error(&format!("load playback track failed: {}", e));
+                    ReportPlaybackResponse {
+                        id: msg.id,
+                        success: false,
+                    }
+                    .send_signal_to_dart();
+                    continue;
                 }
-                .send_signal_to_dart();
-                continue;
-            }
-        };
+            };
 
-        if report_allows_scrobble(&rules, &msg.source)
+        if report_allows_scrobble(&rules, &source_type)
             && let Some(mk) = master_key_or_log(&context)
         {
             let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;

@@ -78,7 +78,7 @@ pub async fn lookup_track_with_rules_and_record_playback(
     user_id: &str,
     track_id: &str,
     source: &str,
-) -> Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+) -> Result<Option<(TrackInfo, SourceRules, String, Option<String>)>> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row = sqlx::query(
         r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
@@ -135,7 +135,7 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
         None
     };
     tx.commit().await?;
-    Ok(Some((info, rules, history_id)))
+    Ok(Some((info, rules, source_type, history_id)))
 }
 
 pub async fn lookup_track_by_file_path(
@@ -1830,7 +1830,7 @@ mod tests {
         let (_dir, pool) = sqlite_test_pool().await;
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, history_id) =
+        let (_, rules, _, history_id) =
             lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
                 .await
                 .expect("record")
@@ -1849,7 +1849,7 @@ mod tests {
             .expect("delete old track");
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, history_id) =
+        let (_, rules, _, history_id) =
             lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
                 .await
                 .expect("record")
@@ -1873,7 +1873,7 @@ mod tests {
             .expect("delete opted-out track");
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, history_id) =
+        let (_, rules, _, history_id) =
             lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
                 .await
                 .expect("record")
@@ -1885,6 +1885,28 @@ mod tests {
             .await
             .expect("history count");
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn playback_report_uses_stored_source_type_not_source_name() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query("UPDATE library_sources SET name = 'jellyfin' WHERE id = 'src-1'")
+            .execute(&pool)
+            .await
+            .expect("rename source");
+
+        let (_, rules, source_type, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "jellyfin")
+                .await
+                .expect("record")
+                .expect("track");
+        assert_eq!(source_type, "local");
+        assert!(crate::libsources::rule::report_allows_scrobble(
+            &rules,
+            &source_type
+        ));
+        assert!(history_id.is_some());
     }
 
     #[tokio::test]

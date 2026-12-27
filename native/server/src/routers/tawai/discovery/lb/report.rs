@@ -45,43 +45,44 @@ pub async fn handle_report_playback(
         }
     };
 
-    let (track, rules, history_id) = match library::lookup_track_with_rules_and_record_playback(
-        db.pool(),
-        &user.id,
-        &payload.track_id,
-        &payload.source,
-    )
-    .await
-    {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) => {
-            tawai_core::utils::logger::error(&format!(
-                "load playback track failed: track {} not found",
-                payload.track_id
-            ));
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ReportPlaybackResponse {
-                    id: payload.id,
-                    success: false,
-                }),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            tawai_core::utils::logger::error(&format!("load playback track failed: {}", e));
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ReportPlaybackResponse {
-                    id: payload.id,
-                    success: false,
-                }),
-            )
-                .into_response();
-        }
-    };
+    let (track, rules, source_type, history_id) =
+        match library::lookup_track_with_rules_and_record_playback(
+            db.pool(),
+            &user.id,
+            &payload.track_id,
+            &payload.source,
+        )
+        .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                tawai_core::utils::logger::error(&format!(
+                    "load playback track failed: track {} not found",
+                    payload.track_id
+                ));
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ReportPlaybackResponse {
+                        id: payload.id,
+                        success: false,
+                    }),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tawai_core::utils::logger::error(&format!("load playback track failed: {}", e));
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ReportPlaybackResponse {
+                        id: payload.id,
+                        success: false,
+                    }),
+                )
+                    .into_response();
+            }
+        };
 
-    if report_allows_scrobble(&rules, &payload.source) {
+    if report_allows_scrobble(&rules, &source_type) {
         let mk = match state.master_key() {
             Ok(key) => key,
             Err(status) => return status.into_response(),

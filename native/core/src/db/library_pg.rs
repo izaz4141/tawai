@@ -78,7 +78,7 @@ pub async fn lookup_track_with_rules_and_record_playback(
     user_id: &str,
     track_id: &str,
     source: &str,
-) -> Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+) -> Result<Option<(TrackInfo, SourceRules, String, Option<String>)>> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
         r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
@@ -136,7 +136,7 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
         None
     };
     tx.commit().await?;
-    Ok(Some((info, rules, history_id)))
+    Ok(Some((info, rules, source_type, history_id)))
 }
 
 pub async fn lookup_track_by_file_path(

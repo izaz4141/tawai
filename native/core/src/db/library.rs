@@ -86,7 +86,7 @@ pub async fn lookup_track_with_rules_and_record_playback(
     user_id: &str,
     track_id: &str,
     source: &str,
-) -> anyhow::Result<Option<(TrackInfo, SourceRules, Option<String>)>> {
+) -> anyhow::Result<Option<(TrackInfo, SourceRules, String, Option<String>)>> {
     match pool {
         DatabasePool::Sqlite(p) => {
             super::library_sq::lookup_track_with_rules_and_record_playback(
