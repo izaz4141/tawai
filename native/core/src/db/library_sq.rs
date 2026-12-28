@@ -1888,7 +1888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playback_report_uses_stored_source_type_not_source_name() {
+    async fn playback_report_preserves_history_label_and_honors_both_jellyfin_signals() {
         let (_dir, pool) = sqlite_test_pool().await;
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
         sqlx::query("UPDATE library_sources SET name = 'jellyfin' WHERE id = 'src-1'")
@@ -1902,11 +1902,42 @@ mod tests {
                 .expect("record")
                 .expect("track");
         assert_eq!(source_type, "local");
-        assert!(crate::libsources::rule::report_allows_scrobble(
+        let history_source: String =
+            sqlx::query_scalar("SELECT source FROM playback_history WHERE id = ?")
+                .bind(history_id.expect("history id"))
+                .fetch_one(&pool)
+                .await
+                .expect("history source");
+        assert_eq!(history_source, "jellyfin");
+        assert!(!crate::libsources::rule::report_allows_scrobble(
             &rules,
+            &history_source,
             &source_type
         ));
+        assert!(crate::libsources::rule::report_allows_scrobble(
+            &rules,
+            "Local",
+            &source_type
+        ));
+
+        sqlx::query(
+            "UPDATE library_sources SET source_type = 'jellyfin', name = 'Custom', rules = '{\"read_only\":true,\"scrobble\":true}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("switch catalog source to jellyfin");
+        let (_, rules, source_type, history_id) =
+            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "Custom")
+                .await
+                .expect("record")
+                .expect("track");
+        assert_eq!(source_type, "jellyfin");
         assert!(history_id.is_some());
+        assert!(!crate::libsources::rule::report_allows_scrobble(
+            &rules,
+            "Custom",
+            &source_type
+        ));
     }
 
     #[tokio::test]
