@@ -2561,6 +2561,180 @@ mod tests {
         assert_eq!(exists, 1);
     }
 
+    async fn spawn_tawai_delete_peer(
+        track_id: &'static str,
+        delete_status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task_requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = task_requests.clone();
+                let delete_status = delete_status.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let request_line = head.lines().next().unwrap_or("");
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {target}"));
+                    let (status, reason, body) = if method == "GET"
+                        && target.starts_with("/api/tawai/library/tracks/by-source/")
+                    {
+                        (
+                            200,
+                            "OK",
+                            serde_json::json!({"id": "", "tracks": [{"id": track_id}]})
+                                .to_string(),
+                        )
+                    } else if method == "DELETE"
+                        && target.starts_with("/api/tawai/library/tracks/")
+                    {
+                        let status = delete_status.load(std::sync::atomic::Ordering::SeqCst);
+                        let reason = if status == 200 {
+                            "OK"
+                        } else {
+                            "Internal Server Error"
+                        };
+                        (
+                            status,
+                            reason,
+                            if status == 200 {
+                                String::new()
+                            } else {
+                                r#"{"error":"peer unavailable"}"#.to_string()
+                            },
+                        )
+                    } else {
+                        (404, "Not Found", "{}".to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            format!("tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"),
+            requests,
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_track_reports_partial_deletion_when_later_tawai_peer_fails() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x37u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+
+        let first_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let second_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let (first_url, first_requests) =
+            spawn_tawai_delete_peer("track-peer", first_status).await;
+        let (second_url, _) = spawn_tawai_delete_peer("track-peer", second_status.clone()).await;
+
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[first_url, second_url],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let err = crate::db::library::delete_track(
+            &delete_pool,
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("later peer failure must report partial deletion");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
+        ));
+        let message = err.to_string();
+        assert!(message.contains("Partial deletion"));
+        assert!(message.contains("peer unavailable"));
+        assert!(!message.contains("local cleanup failed"));
+        assert!(
+            first_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("DELETE "))
+        );
+        assert!(file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+
+        second_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        crate::db::library::delete_track(
+            &delete_pool,
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry after peer recovery must complete");
+        assert!(!file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
     #[tokio::test]
     async fn delete_track_releases_guard_during_peer_delete_and_revalidates() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -846,7 +846,7 @@ fn partial_deletion_error(
     cause: impl std::fmt::Display,
 ) -> anyhow::Error {
     anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
-        "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but local cleanup failed: {cause}",
+        "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but deletion did not complete: {cause}",
         source.name
     )))
 }
@@ -985,14 +985,27 @@ pub async fn delete_track(
         match peer_source.source_type.as_str() {
             "tawai" => {
                 if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
-                    tawai
+                    match tawai
                         .propagate_remote_delete(
                             Some(track_id),
                             Some(&peer_source.id),
                             &peer_source.urls,
                         )
-                        .await?;
-                    remote_deleted = true;
+                        .await
+                    {
+                        Ok(()) => remote_deleted = true,
+                        Err(e) => {
+                            let progressed = e
+                                .downcast_ref::<
+                                    crate::libsources::tawai::PropagateRemoteDeleteError,
+                                >()
+                                .is_some_and(|err| err.remote_deleted());
+                            if progressed {
+                                return Err(partial_deletion_error(track_id, &peer_source, e));
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
             "jellyfin" => {

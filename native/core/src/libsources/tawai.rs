@@ -1487,6 +1487,34 @@ async fn delete_track_from_peer(
     );
 }
 
+#[derive(Debug)]
+pub struct PropagateRemoteDeleteError {
+    completed_peers: usize,
+    cause: anyhow::Error,
+}
+
+impl PropagateRemoteDeleteError {
+    pub fn remote_deleted(&self) -> bool {
+        self.completed_peers > 0
+    }
+
+    pub fn completed_peers(&self) -> usize {
+        self.completed_peers
+    }
+}
+
+impl std::fmt::Display for PropagateRemoteDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+
+impl std::error::Error for PropagateRemoteDeleteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
 impl TawaiParser {
     /// Propagate a track deletion to every configured peer that still lists it.
     pub async fn propagate_remote_delete(
@@ -1504,12 +1532,32 @@ impl TawaiParser {
                 holders.push(peer);
             }
         }
+        let mut completed_peers = 0usize;
+        let mut failure = None;
         for peer in holders {
-            delete_track_from_peer(&self.client, peer, track_id).await?;
-            invalidate_remote_track_caches(peer);
+            match delete_track_from_peer(&self.client, peer, track_id).await {
+                Ok(()) => {
+                    completed_peers += 1;
+                    invalidate_remote_track_caches(peer);
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
         }
         for peer in &peers {
             invalidate_remote_track_caches(peer);
+        }
+        if let Some(cause) = failure {
+            if completed_peers > 0 {
+                return Err(PropagateRemoteDeleteError {
+                    completed_peers,
+                    cause,
+                }
+                .into());
+            }
+            return Err(cause);
         }
         Ok(())
     }
@@ -2383,6 +2431,62 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| r.starts_with("DELETE "))
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_preserves_progress_when_later_peer_delete_fails() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let (_backup_dir, backup) = backup_fixture();
+        let (first, first_url) = spawn_peer(TestPeerState::new(&["track-1"])).await;
+        let mut second_state = TestPeerState::new(&["track-1"]);
+        second_state.delete_status = 500;
+        second_state.delete_body = r#"{"error":"peer unavailable"}"#.to_string();
+        let (second, second_url) = spawn_peer(second_state).await;
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let err = parser
+            .delete(
+                &pool,
+                Some("track-1"),
+                Some("shared"),
+                &as_string(&backup),
+                "",
+                &[first_url, second_url],
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            )
+            .await
+            .expect_err("later peer failure must abort delete");
+
+        let progress = err
+            .downcast_ref::<PropagateRemoteDeleteError>()
+            .expect("failed propagation must preserve progress");
+        assert!(progress.remote_deleted());
+        assert_eq!(progress.completed_peers(), 1);
+        assert!(err.to_string().contains("peer unavailable"));
+        assert!(backup.exists());
+        assert_eq!(
+            first
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("DELETE "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            second
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("DELETE "))
+                .count(),
+            1
         );
     }
 
