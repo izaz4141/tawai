@@ -901,6 +901,7 @@ fn map_track_row(row: sqlx::sqlite::SqliteRow) -> TrackInfo {
         track_peak: row.get("track_peak"),
         source_type: row.get("source_type"),
         file_hash: row.try_get("file_hash").ok().flatten(),
+        added_at: row.try_get("added_at").ok().flatten().unwrap_or_default(),
         sample_rate: row.try_get("sample_rate").ok().flatten(),
         acoust_id_fingerprint: row.try_get("fingerprint").ok().flatten(),
         acoust_id: row.try_get("acoust_id").ok().flatten(),
@@ -1089,7 +1090,7 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
                    a.date AS release_date,
                    ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
                    ls.name AS source, ls.source_type AS source_type, t.cover,
-                   t.file_hash, t.sample_rate,
+                   t.file_hash, t.added_at, t.sample_rate,
                    (SELECT f.fingerprint FROM fingerprints f WHERE f.track_id = t.id) AS fingerprint,
                    (SELECT f.acoust_id FROM fingerprints f WHERE f.track_id = t.id) AS acoust_id,
                    (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
@@ -1888,7 +1889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playback_report_preserves_history_label_and_honors_both_jellyfin_signals() {
+    async fn playback_report_preserves_history_label_and_allows_local_jellyfin_name() {
         let (_dir, pool) = sqlite_test_pool().await;
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
         sqlx::query("UPDATE library_sources SET name = 'jellyfin' WHERE id = 'src-1'")
@@ -1909,14 +1910,8 @@ mod tests {
                 .await
                 .expect("history source");
         assert_eq!(history_source, "jellyfin");
-        assert!(!crate::libsources::rule::report_allows_scrobble(
-            &rules,
-            &history_source,
-            &source_type
-        ));
         assert!(crate::libsources::rule::report_allows_scrobble(
             &rules,
-            "Local",
             &source_type
         ));
 
@@ -1935,7 +1930,6 @@ mod tests {
         assert!(history_id.is_some());
         assert!(!crate::libsources::rule::report_allows_scrobble(
             &rules,
-            "Custom",
             &source_type
         ));
     }
@@ -2561,6 +2555,146 @@ mod tests {
         assert_eq!(exists, 1);
     }
 
+    #[tokio::test]
+    async fn delete_track_rejects_stale_expected_instance() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x29u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("restored.wav");
+        std::fs::write(&file, b"restored").expect("write restored file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"propagate_deletes\":true}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Restored', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert restored track");
+
+        let expected = crate::db::library::ExpectedTrackInstance {
+            file_path: file.to_string_lossy().to_string(),
+            file_hash: None,
+            added_at: "stale-added-at".to_string(),
+        };
+        let err = crate::db::library::delete_track_expecting_instance(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            Some(&expected),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("stale expected instance must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::SourceConflict(_))
+        ));
+        assert!(file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_no_remote_holders_does_not_report_remote_deletion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x2Au8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("blocked.wav");
+        std::fs::create_dir(&file).expect("create blocking directory");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let body = r#"{"id":"","tracks":[]}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[format!(
+                "tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"
+            )],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let err = crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("local unlink failure must fail");
+        assert!(!matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
+        ));
+        assert!(!err.to_string().contains("remote deletion succeeded"));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+        server.abort();
+    }
+
     async fn spawn_tawai_delete_peer(
         track_id: &'static str,
         delete_status: std::sync::Arc<std::sync::atomic::AtomicU16>,
@@ -2595,21 +2729,16 @@ mod tests {
                     let mut parts = request_line.split_whitespace();
                     let method = parts.next().unwrap_or("");
                     let target = parts.next().unwrap_or("");
-                    requests
-                        .lock()
-                        .unwrap()
-                        .push(format!("{method} {target}"));
+                    requests.lock().unwrap().push(format!("{method} {target}"));
                     let (status, reason, body) = if method == "GET"
                         && target.starts_with("/api/tawai/library/tracks/by-source/")
                     {
                         (
                             200,
                             "OK",
-                            serde_json::json!({"id": "", "tracks": [{"id": track_id}]})
-                                .to_string(),
+                            serde_json::json!({"id": "", "tracks": [{"id": track_id}]}).to_string(),
                         )
-                    } else if method == "DELETE"
-                        && target.starts_with("/api/tawai/library/tracks/")
+                    } else if method == "DELETE" && target.starts_with("/api/tawai/library/tracks/")
                     {
                         let status = delete_status.load(std::sync::atomic::Ordering::SeqCst);
                         let reason = if status == 200 {
@@ -2654,8 +2783,7 @@ mod tests {
 
         let first_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
         let second_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
-        let (first_url, first_requests) =
-            spawn_tawai_delete_peer("track-peer", first_status).await;
+        let (first_url, first_requests) = spawn_tawai_delete_peer("track-peer", first_status).await;
         let (second_url, _) = spawn_tawai_delete_peer("track-peer", second_status.clone()).await;
 
         let source_id = crate::db::library_source::add_source(

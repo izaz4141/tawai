@@ -29,6 +29,7 @@ pub struct TrackInfo {
     pub source_type: String,
     pub genres: Vec<String>,
     pub file_hash: Option<String>,
+    pub added_at: String,
     pub sample_rate: Option<i32>,
     pub acoust_id_fingerprint: Option<String>,
     pub acoust_id: Option<String>,

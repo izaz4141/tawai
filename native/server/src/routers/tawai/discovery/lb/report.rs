@@ -82,7 +82,7 @@ pub async fn handle_report_playback(
             }
         };
 
-    if report_allows_scrobble(&rules, &payload.source, &source_type) {
+    if report_allows_scrobble(&rules, &source_type) {
         let mk = match state.master_key() {
             Ok(key) => key,
             Err(status) => return status.into_response(),

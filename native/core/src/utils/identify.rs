@@ -806,6 +806,7 @@ pub fn parsed_track_to_info(track: libsources::ParsedTrack) -> TrackInfo {
         source_type: "download_folder".to_string(),
         genres: tag.genres.clone(),
         file_hash: track.file_hash.clone(),
+        added_at: String::new(),
         sample_rate: track.sample_rate.map(|s| s as i32),
         acoust_id_fingerprint: tag.acoust_id_fingerprint.clone(),
         acoust_id: tag.acoust_id.clone(),

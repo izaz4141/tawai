@@ -316,7 +316,7 @@ pub async fn handle_report_playback(context: Arc<AppContext>) {
                 }
             };
 
-        if report_allows_scrobble(&rules, &msg.source, &source_type)
+        if report_allows_scrobble(&rules, &source_type)
             && let Some(mk) = master_key_or_log(&context)
         {
             let token = history::get_listenbrainz_token(db.pool(), &msg.user_id, &mk).await;

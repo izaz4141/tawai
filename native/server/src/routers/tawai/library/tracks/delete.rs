@@ -16,6 +16,9 @@ pub struct DeleteTrackQuery {
     /// Whether to forward the deletion to remote servers. False prevents
     /// another forwarding hop without suppressing local media deletion.
     propagate: Option<bool>,
+    expected_added_at: Option<String>,
+    expected_file_path: Option<String>,
+    expected_file_hash: Option<String>,
 }
 
 #[utoipa::path(
@@ -46,12 +49,25 @@ pub async fn handle_delete_track(
         Ok(key) => key,
         Err(status) => return status.into_response(),
     };
-    match library::delete_track(
+    let expected_instance = query
+        .expected_added_at
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|added_at| library::ExpectedTrackInstance {
+            file_path: query.expected_file_path.clone().unwrap_or_default(),
+            file_hash: query
+                .expected_file_hash
+                .clone()
+                .filter(|value| !value.is_empty()),
+            added_at: added_at.to_string(),
+        });
+    match library::delete_track_expecting_instance(
         db.pool(),
         &client,
         &user_id,
         &id,
         query.source_id.as_deref(),
+        expected_instance.as_ref(),
         query.propagate.unwrap_or(true),
         &mk,
         Arc::downgrade(&state.context),
@@ -76,6 +92,9 @@ pub async fn handle_delete_track(
                 }
                 Some(library::DeleteTrackError::PartialDeletion(_)) => {
                     (StatusCode::INTERNAL_SERVER_ERROR, "partial_deletion")
+                }
+                Some(library::DeleteTrackError::RemoteDeleteUnknown(_)) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "remote_delete_unknown")
                 }
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             };

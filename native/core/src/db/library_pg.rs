@@ -907,6 +907,7 @@ fn map_track_row(row: sqlx::postgres::PgRow) -> TrackInfo {
         track_gain: row.get("track_gain"),
         track_peak: row.get("track_peak"),
         file_hash: row.try_get("file_hash").ok().flatten(),
+        added_at: row.try_get("added_at").ok().flatten().unwrap_or_default(),
         sample_rate: row.try_get("sample_rate").ok().flatten(),
         acoust_id_fingerprint: row.try_get("fingerprint").ok().flatten(),
         acoust_id: row.try_get("acoust_id").ok().flatten(),
@@ -1089,7 +1090,7 @@ pub async fn reorder_playlist_tracks(
 // ---------------------------------------------------------------------------
 
 pub async fn list_tracks_by_source(pool: &PgPool, source_id: &str) -> Result<Vec<TrackInfo>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
                   ar.name AS artists_string,
                   t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
@@ -1097,7 +1098,7 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
                    a.date AS release_date,
                    ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
                    ls.name AS source, ls.source_type AS source_type, t.cover,
-                   t.file_hash, t.sample_rate,
+                   t.file_hash, {}, t.sample_rate,
                    (SELECT f.fingerprint FROM fingerprints f WHERE f.track_id = t.id) AS fingerprint,
                    (SELECT f.acoust_id FROM fingerprints f WHERE f.track_id = t.id) AS acoust_id,
                    (SELECT STRING_AGG(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
@@ -1107,7 +1108,8 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
             JOIN library_sources ls ON t.source_id = ls.id
             WHERE t.source_id = $1
            ORDER BY ar.name, a.title, t.disc_num, t.track_num"#,
-    )
+        super::ts_utc("t.added_at"),
+    ))
     .bind(source_id)
     .fetch_all(pool)
     .await?;

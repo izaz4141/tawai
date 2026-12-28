@@ -522,6 +522,8 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 
 const REACH_TTL: Duration = Duration::from_secs(60);
 
+const PEER_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn remote_track_cache_key(conn: &RemoteConn) -> Option<String> {
     let source_id = conn.source_id.as_deref()?;
     Some(format!("{}|{}", conn.http_base, source_id))
@@ -1412,15 +1414,21 @@ fn configured_tawai_delete_peers(
     Ok(peers)
 }
 
-async fn fetch_peer_has_track(
+async fn fetch_peer_track(
     client: &reqwest::Client,
     peer: &RemoteConn,
     track_id: &str,
-) -> Result<bool> {
-    let tracks = fetch_remote_tracks(client, peer)
+) -> Result<Option<TrackInfo>> {
+    let tracks = tokio::time::timeout(PEER_DELETE_TIMEOUT, fetch_remote_tracks(client, peer))
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out listing tracks from tawai peer {}",
+                peer.http_base
+            )
+        })?
         .with_context(|| format!("failed to list tracks from tawai peer {}", peer.http_base))?;
-    Ok(tracks.iter().any(|track| track.id == track_id))
+    Ok(tracks.into_iter().find(|track| track.id == track_id))
 }
 
 fn delete_error_code(body: &str) -> Option<String> {
@@ -1433,73 +1441,179 @@ fn delete_error_code(body: &str) -> Option<String> {
         })
 }
 
+#[derive(Debug)]
+struct PeerDeleteFailure {
+    outcome_unknown: bool,
+    cause: anyhow::Error,
+}
+
+impl PeerDeleteFailure {
+    fn known(cause: anyhow::Error) -> Self {
+        Self {
+            outcome_unknown: false,
+            cause,
+        }
+    }
+
+    fn unknown(cause: anyhow::Error) -> Self {
+        Self {
+            outcome_unknown: true,
+            cause,
+        }
+    }
+}
+
+impl std::fmt::Display for PeerDeleteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+
+impl std::error::Error for PeerDeleteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerDeleteOutcome {
+    Deleted,
+    AlreadyAbsent,
+}
+
 async fn delete_track_from_peer(
     client: &reqwest::Client,
     peer: &RemoteConn,
     track_id: &str,
-) -> Result<()> {
+    listed_track: &TrackInfo,
+) -> Result<PeerDeleteOutcome> {
     let source_id = peer
         .source_id
         .as_deref()
         .context("tawai remote delete requires source_id in remote URL")?;
     let delete_url = format!("{}/api/tawai/library/tracks/{}", peer.http_base, track_id);
-    let resp = client
-        .delete(&delete_url)
-        .query(&[("source_id", source_id), ("propagate", "false")])
-        .header("X-API-Key", &peer.api_key)
-        .send()
-        .await
-        .with_context(|| {
-            format!(
-                "tawai remote delete request failed for {} on {}",
-                track_id, peer.http_base
-            )
-        })?;
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
+    let mut query = vec![
+        ("source_id", source_id.to_string()),
+        ("propagate", "false".to_string()),
+    ];
+    if !listed_track.added_at.is_empty() {
+        query.push(("expected_added_at", listed_track.added_at.clone()));
+        query.push(("expected_file_path", listed_track.file_path.clone()));
+        query.push((
+            "expected_file_hash",
+            listed_track.file_hash.clone().unwrap_or_default(),
+        ));
     }
-    let text = resp.text().await.unwrap_or_default();
+    let request = client
+        .delete(&delete_url)
+        .query(&query)
+        .header("X-API-Key", &peer.api_key);
+    let exchange = tokio::time::timeout(PEER_DELETE_TIMEOUT, async {
+        let resp = request.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        Ok::<_, reqwest::Error>((status, text))
+    })
+    .await;
+    let (status, text) = match exchange {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            return Err(
+                PeerDeleteFailure::unknown(anyhow::Error::from(e).context(format!(
+                    "tawai remote delete request failed for {} on {}",
+                    track_id, peer.http_base
+                )))
+                .into(),
+            );
+        }
+        Err(_) => {
+            return Err(PeerDeleteFailure::unknown(anyhow::anyhow!(
+                "tawai remote delete request timed out for {} on {}",
+                track_id,
+                peer.http_base
+            ))
+            .into());
+        }
+    };
+    if status.is_success() {
+        return Ok(PeerDeleteOutcome::Deleted);
+    }
     if status == reqwest::StatusCode::NOT_FOUND {
         if delete_error_code(&text).as_deref() == Some("track_not_found") {
-            if fetch_peer_has_track(client, peer, track_id).await? {
-                anyhow::bail!(
+            let still_listed = fetch_peer_track(client, peer, track_id)
+                .await
+                .map_err(|e| anyhow::Error::new(PeerDeleteFailure::unknown(e)))?;
+            if still_listed.is_some() {
+                return Err(PeerDeleteFailure::known(anyhow::anyhow!(
                     "tawai peer {} reported track_not_found for {} but still lists it",
                     peer.http_base,
                     track_id
-                );
+                ))
+                .into());
             }
-            return Ok(());
+            return Ok(PeerDeleteOutcome::AlreadyAbsent);
         }
-        anyhow::bail!(
+        return Err(PeerDeleteFailure::known(anyhow::anyhow!(
             "tawai remote delete for {} on {} returned an untyped 404: {}",
             track_id,
             peer.http_base,
             text
-        );
+        ))
+        .into());
     }
-    anyhow::bail!(
+    Err(PeerDeleteFailure::known(anyhow::anyhow!(
         "tawai remote delete failed for {} on {}: {} {}",
         track_id,
         peer.http_base,
         status,
         text
-    );
+    ))
+    .into())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PropagateRemoteDeleteSummary {
+    deleted_peers: usize,
+    absent_peers: usize,
+}
+
+impl PropagateRemoteDeleteSummary {
+    pub fn deleted_peers(&self) -> usize {
+        self.deleted_peers
+    }
+
+    pub fn absent_peers(&self) -> usize {
+        self.absent_peers
+    }
 }
 
 #[derive(Debug)]
 pub struct PropagateRemoteDeleteError {
-    completed_peers: usize,
+    completed_deleted: usize,
+    completed_absent: usize,
+    outcome_unknown: bool,
     cause: anyhow::Error,
 }
 
 impl PropagateRemoteDeleteError {
     pub fn remote_deleted(&self) -> bool {
-        self.completed_peers > 0
+        self.completed_deleted > 0
     }
 
     pub fn completed_peers(&self) -> usize {
-        self.completed_peers
+        self.completed_deleted + self.completed_absent
+    }
+
+    pub fn completed_deleted(&self) -> usize {
+        self.completed_deleted
+    }
+
+    pub fn completed_absent(&self) -> usize {
+        self.completed_absent
+    }
+
+    pub fn outcome_unknown(&self) -> bool {
+        self.outcome_unknown
     }
 }
 
@@ -1522,25 +1636,36 @@ impl TawaiParser {
         track_id: Option<&str>,
         source_id: Option<&str>,
         urls: &[String],
-    ) -> Result<()> {
+    ) -> Result<PropagateRemoteDeleteSummary> {
         let track_id = track_id.context("tawai remote delete requires track id")?;
         let expected_source_id = source_id.context("tawai remote delete requires source id")?;
         let peers = configured_tawai_delete_peers(urls, expected_source_id)?;
         let mut holders = Vec::new();
+        let mut preflight_absent = 0usize;
         for peer in &peers {
-            if fetch_peer_has_track(&self.client, peer, track_id).await? {
-                holders.push(peer);
+            match fetch_peer_track(&self.client, peer, track_id).await? {
+                Some(track) => holders.push((peer, track)),
+                None => preflight_absent += 1,
             }
         }
-        let mut completed_peers = 0usize;
+        let mut completed_deleted = 0usize;
+        let mut completed_absent = 0usize;
         let mut failure = None;
-        for peer in holders {
-            match delete_track_from_peer(&self.client, peer, track_id).await {
-                Ok(()) => {
-                    completed_peers += 1;
+        let mut outcome_unknown = false;
+        for (peer, listed_track) in holders {
+            match delete_track_from_peer(&self.client, peer, track_id, &listed_track).await {
+                Ok(PeerDeleteOutcome::Deleted) => {
+                    completed_deleted += 1;
+                    invalidate_remote_track_caches(peer);
+                }
+                Ok(PeerDeleteOutcome::AlreadyAbsent) => {
+                    completed_absent += 1;
                     invalidate_remote_track_caches(peer);
                 }
                 Err(e) => {
+                    outcome_unknown = e
+                        .downcast_ref::<PeerDeleteFailure>()
+                        .is_some_and(|failure| failure.outcome_unknown);
                     failure = Some(e);
                     break;
                 }
@@ -1550,16 +1675,21 @@ impl TawaiParser {
             invalidate_remote_track_caches(peer);
         }
         if let Some(cause) = failure {
-            if completed_peers > 0 {
+            if completed_deleted > 0 || completed_absent > 0 || outcome_unknown {
                 return Err(PropagateRemoteDeleteError {
-                    completed_peers,
+                    completed_deleted,
+                    completed_absent,
+                    outcome_unknown,
                     cause,
                 }
                 .into());
             }
             return Err(cause);
         }
-        Ok(())
+        Ok(PropagateRemoteDeleteSummary {
+            deleted_peers: completed_deleted,
+            absent_peers: preflight_absent + completed_absent,
+        })
     }
 
     /// Delete the local backup and optionally forward the delete to peers.
@@ -1805,6 +1935,7 @@ mod tests {
             source_type: "tawai".into(),
             genres: vec![],
             file_hash: None,
+            added_at: String::new(),
             sample_rate: None,
             acoust_id_fingerprint: None,
             acoust_id: None,
@@ -2073,10 +2204,12 @@ mod tests {
 
     struct TestPeerState {
         tracks: std::sync::Mutex<Vec<String>>,
+        track_added_at: String,
         list_status: u16,
         delete_status: u16,
         delete_body: String,
         remove_on_delete: bool,
+        stall_delete_body: bool,
         requests: std::sync::Mutex<Vec<String>>,
     }
 
@@ -2084,10 +2217,12 @@ mod tests {
         fn new(tracks: &[&str]) -> Self {
             Self {
                 tracks: std::sync::Mutex::new(tracks.iter().map(|s| s.to_string()).collect()),
+                track_added_at: String::new(),
                 list_status: 200,
                 delete_status: 200,
                 delete_body: String::new(),
                 remove_on_delete: true,
+                stall_delete_body: false,
                 requests: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2139,7 +2274,15 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .map(|id| serde_json::json!({"id": id}))
+                                .map(|id| {
+                                    let mut track = serde_json::json!({"id": id});
+                                    if !state.track_added_at.is_empty() {
+                                        track["added_at"] = serde_json::json!(state.track_added_at);
+                                        track["file_path"] = serde_json::json!("backup.wav");
+                                        track["file_hash"] = serde_json::json!("hash-1");
+                                    }
+                                    track
+                                })
                                 .collect();
                             let body = serde_json::json!({"id": "", "tracks": tracks}).to_string();
                             (200, body)
@@ -2154,6 +2297,15 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .retain(|track| track != track_id);
+                        }
+                        if state.stall_delete_body {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            return;
                         }
                         (state.delete_status, state.delete_body.clone())
                     } else {
@@ -2499,6 +2651,160 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("invalid tawai peer URL at index 0"));
         assert!(!message.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn delete_sends_expected_instance_from_fresh_list() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let (_backup_dir, backup) = backup_fixture();
+        let mut state = TestPeerState::new(&["track-1"]);
+        state.track_added_at = "2026-01-02T03:04:05.000Z".to_string();
+        let (peer, url) = spawn_peer(state).await;
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        parser
+            .delete(
+                &pool,
+                Some("track-1"),
+                Some("shared"),
+                &as_string(&backup),
+                "",
+                &[url],
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            )
+            .await
+            .expect("delete");
+
+        let requests = peer.requests.lock().unwrap().clone();
+        let delete = requests
+            .iter()
+            .find(|r| r.starts_with("DELETE "))
+            .expect("delete request");
+        assert!(delete.contains("expected_added_at="));
+        assert!(delete.contains("expected_file_path=backup.wav"));
+        assert!(delete.contains("expected_file_hash=hash-1"));
+    }
+
+    #[tokio::test]
+    async fn delete_times_out_when_peer_list_stalls() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let (_backup_dir, backup) = backup_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept peer");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let url = format!("tawai://127.0.0.1:{port}@test-key?source_id=shared&scheme=http");
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(8),
+            parser.delete(
+                &pool,
+                Some("track-1"),
+                Some("shared"),
+                &as_string(&backup),
+                "",
+                &[url],
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            ),
+        )
+        .await
+        .expect("peer list deadline must expire before outer timeout")
+        .expect_err("stalled list must fail");
+        assert!(err.to_string().contains("timed out listing tracks"));
+        assert!(backup.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_timeout_preserves_completed_peer_count() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let (_backup_dir, backup) = backup_fixture();
+        let (first, first_url) = spawn_peer(TestPeerState::new(&["track-1"])).await;
+        let mut stalled_state = TestPeerState::new(&["track-1"]);
+        stalled_state.stall_delete_body = true;
+        let (stalled, stalled_url) = spawn_peer(stalled_state).await;
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(8),
+            parser.delete(
+                &pool,
+                Some("track-1"),
+                Some("shared"),
+                &as_string(&backup),
+                "",
+                &[first_url, stalled_url],
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            ),
+        )
+        .await
+        .expect("delete deadline must expire before outer timeout")
+        .expect_err("stalled delete must fail");
+
+        let progress = err
+            .downcast_ref::<PropagateRemoteDeleteError>()
+            .expect("timeout after a completed peer must preserve progress");
+        assert_eq!(progress.completed_peers(), 1);
+        assert_eq!(progress.completed_deleted(), 1);
+        assert!(progress.remote_deleted());
+        assert!(progress.outcome_unknown());
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(
+            first
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("DELETE "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            stalled
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("DELETE "))
+                .count(),
+            1
+        );
+        assert!(backup.exists());
+    }
+
+    #[tokio::test]
+    async fn propagate_remote_delete_summary_distinguishes_absence() {
+        let (peer, url) = spawn_peer(TestPeerState::new(&[])).await;
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let summary = parser
+            .propagate_remote_delete(Some("track-1"), Some("shared"), &[url])
+            .await
+            .expect("no-holder propagation");
+
+        assert_eq!(summary.deleted_peers(), 0);
+        assert_eq!(summary.absent_peers(), 1);
+        assert!(
+            peer.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("GET "))
+        );
     }
 
     #[tokio::test]

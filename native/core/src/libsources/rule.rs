@@ -110,12 +110,8 @@ impl SourceRules {
     }
 }
 
-pub fn report_allows_scrobble(
-    rules: &SourceRules,
-    reported_source: &str,
-    source_type: &str,
-) -> bool {
-    rules.scrobble && reported_source != "jellyfin" && source_type != "jellyfin"
+pub fn report_allows_scrobble(rules: &SourceRules, origin_source_type: &str) -> bool {
+    rules.scrobble && origin_source_type != "jellyfin"
 }
 
 pub fn source_is_editable(source_type: &str, rules: &SourceRules) -> bool {
@@ -192,22 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn reported_jellyfin_label_or_catalog_type_suppresses_scrobble() {
+    fn catalog_jellyfin_origin_suppresses_scrobble() {
         let local = SourceRules::defaults_for("local");
-        assert!(report_allows_scrobble(&local, "Local", "local"));
-        assert!(!report_allows_scrobble(&local, "jellyfin", "local"));
-        assert!(!report_allows_scrobble(&local, "Local", "jellyfin"));
+        assert!(report_allows_scrobble(&local, "local"));
+        assert!(!report_allows_scrobble(&local, "jellyfin"));
 
         let jellyfin = SourceRules::defaults_for("jellyfin");
-        assert!(!report_allows_scrobble(&jellyfin, "Jellyfin", "jellyfin"));
+        assert!(!report_allows_scrobble(&jellyfin, "jellyfin"));
         let enabled_jellyfin = SourceRules::parse_for("jellyfin", r#"{"scrobble":true}"#);
-        assert!(!report_allows_scrobble(
-            &enabled_jellyfin,
-            "Local",
-            "jellyfin"
-        ));
+        assert!(!report_allows_scrobble(&enabled_jellyfin, "jellyfin"));
 
         let disabled = SourceRules::parse_for("local", r#"{"scrobble":false}"#);
-        assert!(!report_allows_scrobble(&disabled, "Local", "local"));
+        assert!(!report_allows_scrobble(&disabled, "local"));
     }
 }

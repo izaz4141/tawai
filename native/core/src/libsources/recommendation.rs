@@ -413,6 +413,7 @@ fn parse_extra_track(file_path: &str, extra: Option<&str>) -> Option<TrackInfo> 
         source_type: String::new(),
         genres: vec![],
         file_hash: None,
+        added_at: String::new(),
         sample_rate: None,
         acoust_id_fingerprint: None,
         acoust_id: None,

@@ -824,6 +824,7 @@ pub enum DeleteTrackError {
     ReadOnly(String),
     SourceConflict(String),
     PartialDeletion(String),
+    RemoteDeleteUnknown(String),
 }
 
 impl std::fmt::Display for DeleteTrackError {
@@ -833,7 +834,8 @@ impl std::fmt::Display for DeleteTrackError {
             | Self::Forbidden(message)
             | Self::ReadOnly(message)
             | Self::SourceConflict(message)
-            | Self::PartialDeletion(message) => write!(f, "{message}"),
+            | Self::PartialDeletion(message)
+            | Self::RemoteDeleteUnknown(message) => write!(f, "{message}"),
         }
     }
 }
@@ -849,6 +851,47 @@ fn partial_deletion_error(
         "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but deletion did not complete: {cause}",
         source.name
     )))
+}
+
+fn partial_absent_deletion_error(
+    track_id: &str,
+    source: &crate::signals::library::LibrarySourceInfo,
+    cause: impl std::fmt::Display,
+) -> anyhow::Error {
+    anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+        "Partial deletion for track '{track_id}' from source '{}': remote copies were confirmed absent but deletion did not complete: {cause}",
+        source.name
+    )))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedTrackInstance {
+    pub file_path: String,
+    pub file_hash: Option<String>,
+    pub added_at: String,
+}
+
+impl ExpectedTrackInstance {
+    fn matches(&self, target: &super::library_source::TrackDeleteTarget) -> bool {
+        self.file_path == target.file_path
+            && self.file_hash == target.file_hash
+            && self.added_at == target.added_at
+    }
+}
+
+fn validate_expected_instance(
+    track_id: &str,
+    expected: Option<&ExpectedTrackInstance>,
+    target: &super::library_source::TrackDeleteTarget,
+) -> anyhow::Result<()> {
+    if let Some(expected) = expected
+        && !expected.matches(target)
+    {
+        return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(
+            format!("Track {track_id} instance changed before deletion"),
+        )));
+    }
+    Ok(())
 }
 
 /// Revalidate the caller, source rules, and track row while the source
@@ -915,6 +958,32 @@ pub async fn delete_track(
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> anyhow::Result<()> {
+    delete_track_expecting_instance(
+        pool,
+        client,
+        user_id,
+        track_id,
+        expected_source_id,
+        None,
+        propagate,
+        master_key,
+        context,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_track_expecting_instance(
+    pool: &DatabasePool,
+    client: &reqwest::Client,
+    user_id: &str,
+    track_id: &str,
+    expected_source_id: Option<&str>,
+    expected_instance: Option<&ExpectedTrackInstance>,
+    propagate: bool,
+    master_key: &KeyBytes,
+    context: Weak<AppContext>,
+) -> anyhow::Result<()> {
     let initial_target = super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
         .ok_or_else(|| {
@@ -922,6 +991,7 @@ pub async fn delete_track(
                 "Track {track_id} not found or has no source"
             )))
         })?;
+    validate_expected_instance(track_id, expected_instance, &initial_target)?;
     let initial_source = initial_target.source;
     if let Some(expected_source_id) = expected_source_id
         && initial_source.id != expected_source_id
@@ -972,6 +1042,7 @@ pub async fn delete_track(
     let mut source = mutation_guard.source().clone();
     let mut target =
         validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
+    validate_expected_instance(track_id, expected_instance, &target)?;
     let forward_remote = propagate && source.rules.propagate_deletes;
 
     let mut mutation_guard = Some(mutation_guard);
@@ -993,15 +1064,30 @@ pub async fn delete_track(
                         )
                         .await
                     {
-                        Ok(()) => remote_deleted = true,
+                        Ok(summary) => {
+                            remote_deleted = summary.deleted_peers() > 0;
+                        }
                         Err(e) => {
-                            let progressed = e
-                                .downcast_ref::<
-                                    crate::libsources::tawai::PropagateRemoteDeleteError,
-                                >()
-                                .is_some_and(|err| err.remote_deleted());
-                            if progressed {
+                            let progress = e.downcast_ref::<
+                                crate::libsources::tawai::PropagateRemoteDeleteError,
+                            >();
+                            if progress.is_some_and(|err| err.completed_deleted() > 0) {
                                 return Err(partial_deletion_error(track_id, &peer_source, e));
+                            }
+                            if progress.is_some_and(|err| err.outcome_unknown()) {
+                                return Err(anyhow::Error::new(
+                                    DeleteTrackError::RemoteDeleteUnknown(format!(
+                                        "Remote deletion outcome for track '{track_id}' from source '{}' is unknown; recheck peer state: {e}",
+                                        peer_source.name
+                                    )),
+                                ));
+                            }
+                            if progress.is_some_and(|err| err.completed_absent() > 0) {
+                                return Err(partial_absent_deletion_error(
+                                    track_id,
+                                    &peer_source,
+                                    e,
+                                ));
                             }
                             return Err(e);
                         }
@@ -1069,6 +1155,12 @@ pub async fn delete_track(
                     return Err(e);
                 }
             };
+        if let Err(e) = validate_expected_instance(track_id, expected_instance, &target) {
+            if remote_deleted {
+                return Err(partial_deletion_error(track_id, &source, e));
+            }
+            return Err(e);
+        }
         if !handed_off_target.same_track_instance(&target) {
             let cause = format!(
                 "track '{track_id}' was replaced while remote deletion was in progress; preserved replacement at '{}'",
