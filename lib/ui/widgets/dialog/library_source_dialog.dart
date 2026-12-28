@@ -623,7 +623,10 @@ class _LibrarySourceDialogState extends State<LibrarySourceDialog> {
       ),
       ListSwitch(
         title: 'Scrobble',
-        subtitle: 'Submit plays to connected scrobbling services.',
+        subtitle: _sourceType == 'jellyfin'
+            ? 'Scrobbling is not supported for Jellyfin sources.'
+            : 'Submit plays to connected scrobbling services.',
+        enabled: _sourceType != 'jellyfin',
         valueListenable: _scrobble,
         defaultValue: defaults.scrobble,
       ),
