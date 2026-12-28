@@ -24,6 +24,12 @@ use nadeko_core::config::AppConfig;
 use nadeko_core::master_key::KeyBytes;
 use nadeko_core::metrics;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOptions {
+    pub propagate_remote: bool,
+    pub delete_local_file: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedTrack {
     pub tag: AudioTag,
@@ -437,10 +443,8 @@ impl SourceParser {
         result
     }
 
-    /// Delete a track's materials. `mirror_remote` controls whether the delete
-    /// is propagated back to the source's remote server: user-initiated deletes
-    /// mirror (`true`), while automated scan-time duplicate cleanup must only
-    /// touch local state (`false`) so it can never destroy a shared remote copy.
+    /// Delete a track's materials using separate controls for remote
+    /// forwarding and local media removal.
     #[tracing::instrument(
         name = "tawai.outbound.delete",
         skip_all,
@@ -454,24 +458,22 @@ impl SourceParser {
         source_id: Option<&str>,
         url: &str,
         urls: &[String],
-        mirror_remote: bool,
+        options: DeleteOptions,
     ) -> Result<()> {
-        let outbound =
-            mirror_remote && matches!(self, SourceParser::Jellyfin(_) | SourceParser::Tawai(_));
+        let outbound = options.propagate_remote
+            && matches!(self, SourceParser::Jellyfin(_) | SourceParser::Tawai(_));
         let result = match self {
-            SourceParser::Local => local::delete_file(file_path),
-            SourceParser::Jellyfin(p) => p.delete(file_path, url, mirror_remote).await,
+            SourceParser::Local => {
+                if options.delete_local_file {
+                    local::delete_file(file_path)
+                } else {
+                    Ok(())
+                }
+            }
+            SourceParser::Jellyfin(p) => p.delete(file_path, url, options.propagate_remote).await,
             SourceParser::Tawai(p) => {
-                p.delete(
-                    pool,
-                    track_id,
-                    source_id,
-                    file_path,
-                    url,
-                    urls,
-                    mirror_remote,
-                )
-                .await
+                p.delete(pool, track_id, source_id, file_path, url, urls, options)
+                    .await
             }
             SourceParser::Recommendation(_) => {
                 recommendation::delete(pool, track_id, source_id, file_path).await

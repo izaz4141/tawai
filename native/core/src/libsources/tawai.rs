@@ -14,7 +14,7 @@ use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::db::{library, library_source};
 use crate::libsources::{
-    EnumeratedTrack, ParsedTrack, ScanDiff, ScannedTrack, SourceScanPolicy, local,
+    DeleteOptions, EnumeratedTrack, ParsedTrack, ScanDiff, ScannedTrack, SourceScanPolicy, local,
 };
 use crate::signals::discovery::{JellyfinLibraryInfo, ServerTestResult};
 use crate::signals::library::{
@@ -1514,8 +1514,7 @@ impl TawaiParser {
         Ok(())
     }
 
-    /// Delete the local backup, mirroring to the remote when `mirror_remote`
-    /// is set.
+    /// Delete the local backup and optionally forward the delete to peers.
     pub async fn delete(
         &self,
         _pool: &DatabasePool,
@@ -1524,11 +1523,15 @@ impl TawaiParser {
         file_path: &str,
         _url: &str,
         urls: &[String],
-        mirror_remote: bool,
+        options: DeleteOptions,
     ) -> Result<()> {
-        if mirror_remote {
+        if options.propagate_remote {
             self.propagate_remote_delete(track_id, source_id, urls)
                 .await?;
+        }
+
+        if !options.delete_local_file {
+            return Ok(());
         }
 
         let result = match std::fs::remove_file(file_path) {
@@ -2150,7 +2153,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[holder_url, other_url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect("delete");
@@ -2187,7 +2193,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &urls,
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect("delete");
@@ -2219,7 +2228,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[first_url, second_url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect("delete should complete when all peers lack the track");
@@ -2251,7 +2263,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect("structured not_found followed by absence should complete");
@@ -2284,7 +2299,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect_err("still-listed track must fail delete");
@@ -2318,7 +2336,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect_err("untyped 404 must be a protocol error");
@@ -2345,7 +2366,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[holder_url, failing_url],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect_err("peer list failure must abort delete");
@@ -2389,7 +2413,10 @@ mod tests {
                 &as_string(&backup),
                 "",
                 &[mismatch],
-                true,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
             )
             .await
             .expect_err("peer source mismatch must fail");

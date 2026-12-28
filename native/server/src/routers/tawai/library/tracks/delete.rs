@@ -13,6 +13,8 @@ use crate::utils::server::SharedState;
 #[derive(Deserialize)]
 pub struct DeleteTrackQuery {
     source_id: Option<String>,
+    /// Whether to forward the deletion to remote servers. False prevents
+    /// another forwarding hop without suppressing local media deletion.
     propagate: Option<bool>,
 }
 

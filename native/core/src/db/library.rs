@@ -972,11 +972,11 @@ pub async fn delete_track(
     let mut source = mutation_guard.source().clone();
     let mut target =
         validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
-    let propagate = propagate && source.rules.propagate_deletes;
+    let forward_remote = propagate && source.rules.propagate_deletes;
 
     let mut mutation_guard = Some(mutation_guard);
     let mut remote_deleted = false;
-    if propagate && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
+    if forward_remote && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
         let peer_source = source.clone();
         let peer_file_path = target.file_path.clone();
         drop(mutation_guard.take());
@@ -1011,7 +1011,10 @@ pub async fn delete_track(
                             Some(&peer_source.id),
                             &url,
                             &peer_source.urls,
-                            true,
+                            crate::libsources::DeleteOptions {
+                                propagate_remote: true,
+                                delete_local_file: false,
+                            },
                         )
                         .await?;
                     remote_deleted = true;
@@ -1058,11 +1061,6 @@ pub async fn delete_track(
     let _mutation_guard = mutation_guard.expect("guard held for local mutation");
 
     let local_result: anyhow::Result<()> = async {
-        if source.source_type == "local" && !propagate {
-            delete_track_by_id_in_source(pool, track_id, &source.id).await?;
-            return Ok(());
-        }
-
         if let Some(parser) = parser {
             parser
                 .delete(
@@ -1072,7 +1070,10 @@ pub async fn delete_track(
                     Some(&source.id),
                     "",
                     &source.urls,
-                    false,
+                    crate::libsources::DeleteOptions {
+                        propagate_remote: false,
+                        delete_local_file: true,
+                    },
                 )
                 .await?;
         }

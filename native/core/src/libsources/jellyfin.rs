@@ -214,7 +214,7 @@ impl JellyfinParser {
     }
 
     /// Deletes the item from the Jellyfin server (`DELETE /Items/{id}`).
-    /// Only mirrors the delete when `mirror_remote` is set: user-initiated
+    /// Only propagates the delete when `propagate_remote` is set: user-initiated
     /// deletes pass `true`, while scan-time duplicate cleanup passes `false`
     /// so a scan can never remove items from the shared Jellyfin library.
     pub async fn delete(

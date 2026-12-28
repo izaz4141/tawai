@@ -2152,12 +2152,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_track_local_source_without_propagation_keeps_file() {
+    async fn delete_track_local_source_removes_file_without_propagation() {
         let (_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0x25u8; 32]);
         let file_dir = tempfile::tempdir().expect("file dir");
-        let file = file_dir.path().join("keep.wav");
-        std::fs::write(&file, b"keep").expect("write file");
+        let file = file_dir.path().join("remove.wav");
+        std::fs::write(&file, b"remove").expect("write file");
         sqlx::query(
             "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"propagate_deletes\":false}')",
         )
@@ -2178,14 +2178,122 @@ mod tests {
             "owner-1",
             "track-local",
             Some("src-local"),
-            true,
+            false,
             &mk,
             std::sync::Weak::new(),
         )
         .await
         .expect("delete local track");
 
-        assert!(file.exists());
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_receiver_removes_file_even_with_propagation_enabled() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("receiver.wav");
+        std::fs::write(&file, b"receiver").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("delete local track");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_unlink_failure_keeps_row_for_retry() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("blocked.wav");
+        std::fs::create_dir(&file).expect("create blocking directory");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("unlink failure must not report success");
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+
+        std::fs::remove_dir(&file).expect("remove blocking directory");
+        std::fs::write(&file, b"retry").expect("write file for retry");
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry deletes local track");
+        assert!(!file.exists());
         let exists: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
                 .fetch_one(&pool)

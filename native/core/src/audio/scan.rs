@@ -907,8 +907,8 @@ pub async fn run_scan(
                         }
                     };
                     // A surviving copy exists (or was kept this scan) — remove this file.
-                    // `mirror_remote = false`: scan-time cleanup must never propagate
-                    // the delete back to a remote server's shared copy.
+                    // Scan-time cleanup removes only local media and must never
+                    // propagate the delete back to a remote server's shared copy.
                     match parser
                         .delete(
                             pool,
@@ -917,7 +917,10 @@ pub async fn run_scan(
                             Some(&latest_source.id),
                             &url,
                             &latest_source.urls,
-                            false,
+                            crate::libsources::DeleteOptions {
+                                propagate_remote: false,
+                                delete_local_file: true,
+                            },
                         )
                         .await
                     {
