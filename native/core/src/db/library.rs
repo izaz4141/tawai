@@ -978,7 +978,8 @@ pub async fn delete_track(
     let mut remote_deleted = false;
     if forward_remote && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
         let peer_source = source.clone();
-        let peer_file_path = target.file_path.clone();
+        let handed_off_target = target.clone();
+        let peer_file_path = handed_off_target.file_path.clone();
         drop(mutation_guard.take());
 
         match peer_source.source_type.as_str() {
@@ -1055,6 +1056,16 @@ pub async fn delete_track(
                     return Err(e);
                 }
             };
+        if !handed_off_target.same_track_instance(&target) {
+            let cause = format!(
+                "track '{track_id}' was replaced while remote deletion was in progress; preserved replacement at '{}'",
+                target.file_path
+            );
+            if remote_deleted {
+                return Err(partial_deletion_error(track_id, &source, cause));
+            }
+            return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(cause)));
+        }
         mutation_guard = Some(guard);
     }
 

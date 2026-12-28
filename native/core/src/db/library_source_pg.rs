@@ -302,9 +302,10 @@ pub async fn get_track_delete_target(
     track_id: &str,
     master_key: &KeyBytes,
 ) -> Result<Option<TrackDeleteTarget>> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, String, String, Option<String>, String, String, String)>(
+    let row = sqlx::query_as::<_, (String, Option<String>, String, String, String, String, String, String, String, Option<String>, String, String, String)>(
         &format!(
-            "SELECT t.file_path, ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, {}, {}, {}, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
+            "SELECT t.file_path, t.file_hash, {}, ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, {}, {}, {}, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
+            super::ts_utc("t.added_at"),
             super::ts_utc("ls.last_sync_at"),
             super::ts_utc("ls.created_at"),
             super::ts_utc("ls.updated_at"),
@@ -316,6 +317,8 @@ pub async fn get_track_delete_target(
     Ok(row.map(
         |(
             file_path,
+            file_hash,
+            added_at,
             id,
             source_type,
             urls_json,
@@ -330,6 +333,8 @@ pub async fn get_track_delete_target(
             let rules = SourceRules::parse_for(&source_type, &rules_json);
             TrackDeleteTarget {
                 file_path,
+                file_hash,
+                added_at,
                 source: LibrarySourceInfo {
                     id,
                     source_type,

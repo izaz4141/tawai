@@ -17,9 +17,21 @@ pub struct ResolvedTagWriteTarget {
     pub source: Option<LibrarySourceInfo>,
 }
 
+#[derive(Clone)]
 pub struct TrackDeleteTarget {
     pub source: LibrarySourceInfo,
     pub file_path: String,
+    pub file_hash: Option<String>,
+    pub added_at: String,
+}
+
+impl TrackDeleteTarget {
+    pub fn same_track_instance(&self, other: &Self) -> bool {
+        self.source.id == other.source.id
+            && self.file_path == other.file_path
+            && self.file_hash == other.file_hash
+            && self.added_at == other.added_at
+    }
 }
 
 static SOURCE_MUTATION_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>> =
