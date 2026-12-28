@@ -1561,6 +1561,16 @@ async fn delete_track_from_peer(
         ))
         .into());
     }
+    if delete_error_code(&text).as_deref() == Some("partial_deletion") {
+        return Err(PeerDeleteFailure::unknown(anyhow::anyhow!(
+            "tawai remote delete for {} on {} reported partial deletion: {} {}",
+            track_id,
+            peer.http_base,
+            status,
+            text
+        ))
+        .into());
+    }
     Err(PeerDeleteFailure::known(anyhow::anyhow!(
         "tawai remote delete failed for {} on {}: {} {}",
         track_id,
@@ -2545,6 +2555,43 @@ mod tests {
             .expect_err("untyped 404 must be a protocol error");
 
         assert!(err.to_string().contains("untyped 404"));
+        assert!(backup.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_marks_peer_partial_deletion_as_unknown() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let (_backup_dir, backup) = backup_fixture();
+        let mut state = TestPeerState::new(&["track-1"]);
+        state.delete_status = 500;
+        state.delete_body =
+            r#"{"error":"media removed but row cleanup failed","code":"partial_deletion"}"#
+                .to_string();
+        let (_peer, url) = spawn_peer(state).await;
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let err = parser
+            .delete(
+                &pool,
+                Some("track-1"),
+                Some("shared"),
+                &as_string(&backup),
+                "",
+                &[url],
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            )
+            .await
+            .expect_err("partial peer deletion must fail");
+
+        let progress = err
+            .downcast_ref::<PropagateRemoteDeleteError>()
+            .expect("partial deletion must preserve unknown outcome");
+        assert!(progress.outcome_unknown());
+        assert!(!progress.remote_deleted());
+        assert!(err.to_string().contains("partial deletion"));
         assert!(backup.exists());
     }
 

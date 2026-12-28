@@ -2328,6 +2328,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_track_media_removed_row_failure_reports_partial_deletion() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x29u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("orphan.wav");
+        std::fs::write(&file, b"orphan").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+        sqlx::query(
+            "CREATE TRIGGER fail_track_delete BEFORE DELETE ON tracks BEGIN SELECT RAISE(ABORT, 'forced track delete failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failing trigger");
+
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("row cleanup failure must not report success");
+        assert!(matches!(
+            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
+            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
+        ));
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+
+        sqlx::query("DROP TRIGGER fail_track_delete")
+            .execute(&pool)
+            .await
+            .expect("drop failing trigger");
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry deletes stale row");
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
     async fn delete_track_local_source_with_propagation_removes_file() {
         let (_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0x26u8; 32]);

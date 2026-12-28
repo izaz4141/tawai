@@ -1177,6 +1177,7 @@ pub async fn delete_track_expecting_instance(
     let _mutation_guard = mutation_guard.expect("guard held for local mutation");
 
     let local_result: anyhow::Result<()> = async {
+        let mut delete_step_completed = false;
         if let Some(parser) = parser {
             parser
                 .delete(
@@ -1192,9 +1193,18 @@ pub async fn delete_track_expecting_instance(
                     },
                 )
                 .await?;
+            delete_step_completed = true;
         }
 
-        delete_track_by_id_in_source(pool, track_id, &source.id).await?;
+        if let Err(e) = delete_track_by_id_in_source(pool, track_id, &source.id).await {
+            if delete_step_completed && !remote_deleted {
+                return Err(anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+                    "Partial deletion for track '{track_id}' from source '{}': deletion step completed but catalog row cleanup failed: {e}",
+                    source.name
+                ))));
+            }
+            return Err(e);
+        }
         Ok(())
     }
     .await;
