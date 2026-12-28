@@ -18,6 +18,7 @@ use crate::app_context::AppContext;
 use crate::audio::scan::LogSender;
 use crate::audio::tags::AudioTag;
 use crate::db::database::DatabasePool;
+use crate::db::library_source::SourceMutationGuard;
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::config::AppConfig;
 use nadeko_core::master_key::KeyBytes;
@@ -32,6 +33,43 @@ pub struct ParsedTrack {
     pub sample_rate: Option<u32>,
     pub bitrate: Option<u32>,
     pub file_size: u64,
+}
+
+pub struct ScannedTrack {
+    pub track: ParsedTrack,
+    pub source_guard: Option<SourceMutationGuard>,
+}
+
+impl ScannedTrack {
+    pub fn unguarded(track: ParsedTrack) -> Self {
+        Self {
+            track,
+            source_guard: None,
+        }
+    }
+
+    pub fn guarded(track: ParsedTrack, source_guard: SourceMutationGuard) -> Self {
+        Self {
+            track,
+            source_guard: Some(source_guard),
+        }
+    }
+}
+
+impl Deref for ScannedTrack {
+    type Target = ParsedTrack;
+    fn deref(&self) -> &Self::Target {
+        &self.track
+    }
+}
+
+impl std::fmt::Debug for ScannedTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScannedTrack")
+            .field("track", &self.track)
+            .field("source_guard", &self.source_guard.is_some())
+            .finish()
+    }
 }
 
 pub struct SourceScanPolicy<'a> {
@@ -327,7 +365,7 @@ impl SourceParser {
         read_only: bool,
         policy: Option<&SourceScanPolicy<'_>>,
         log_tx: &Option<LogSender>,
-    ) -> Result<ParsedTrack> {
+    ) -> Result<ScannedTrack> {
         match self {
             SourceParser::Local => match (read_only, policy) {
                 (false, Some(policy)) => {
@@ -338,16 +376,21 @@ impl SourceParser {
                     )
                     .await
                     {
-                        Ok(_guard) => local::scan_file(Path::new(file_path), false),
+                        Ok(guard) => local::scan_file(Path::new(file_path), false)
+                            .map(|track| ScannedTrack::guarded(track, guard)),
                         Err(crate::db::library_source::SourceMutationError::ReadOnly(_)) => {
                             local::scan_file(Path::new(file_path), true)
+                                .map(ScannedTrack::unguarded)
                         }
                         Err(e) => Err(e.into()),
                     }
                 }
-                _ => local::scan_file(Path::new(file_path), read_only),
+                _ => local::scan_file(Path::new(file_path), read_only).map(ScannedTrack::unguarded),
             },
-            SourceParser::Jellyfin(p) => p.scan_file(url, file_path, log_tx).await,
+            SourceParser::Jellyfin(p) => p
+                .scan_file(url, file_path, log_tx)
+                .await
+                .map(ScannedTrack::unguarded),
             SourceParser::Tawai(p) => {
                 p.scan_file(url, urls, file_path, track_id, read_only, policy, log_tx)
                     .await

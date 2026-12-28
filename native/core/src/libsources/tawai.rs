@@ -13,7 +13,9 @@ use crate::audio::scan::{LogSender, stream_log};
 use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::db::{library, library_source};
-use crate::libsources::{EnumeratedTrack, ParsedTrack, ScanDiff, SourceScanPolicy, local};
+use crate::libsources::{
+    EnumeratedTrack, ParsedTrack, ScanDiff, ScannedTrack, SourceScanPolicy, local,
+};
 use crate::signals::discovery::{JellyfinLibraryInfo, ServerTestResult};
 use crate::signals::library::{
     LibrarySourceInfo, ListLibrarySourcesResponse, ListTracksResponse, TrackInfo,
@@ -723,10 +725,18 @@ impl Drop for StagedDownload {
     }
 }
 
-#[derive(Debug)]
 enum CommitStagedOutcome {
-    Committed,
+    Committed(Option<library_source::SourceMutationGuard>),
     ReadOnly,
+}
+
+impl std::fmt::Debug for CommitStagedOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Committed(guard) => f.debug_tuple("Committed").field(&guard.is_some()).finish(),
+            Self::ReadOnly => f.write_str("ReadOnly"),
+        }
+    }
 }
 
 async fn commit_staged_download(
@@ -739,7 +749,7 @@ async fn commit_staged_download(
         match library_source::guard_source_mutation(policy.pool, policy.source, policy.master_key)
             .await
         {
-            Ok(_guard) => {
+            Ok(guard) => {
                 if let Some(expected) = expected_delete_epoch
                     && source_delete_epoch(&policy.source.id) != expected
                 {
@@ -750,7 +760,7 @@ async fn commit_staged_download(
                 }
                 tokio::fs::rename(staged.path(), dest).await?;
                 staged.mark_committed();
-                Ok(CommitStagedOutcome::Committed)
+                Ok(CommitStagedOutcome::Committed(Some(guard)))
             }
             Err(library_source::SourceMutationError::ReadOnly(_)) => {
                 Ok(CommitStagedOutcome::ReadOnly)
@@ -760,7 +770,7 @@ async fn commit_staged_download(
     } else {
         tokio::fs::rename(staged.path(), dest).await?;
         staged.mark_committed();
-        Ok(CommitStagedOutcome::Committed)
+        Ok(CommitStagedOutcome::Committed(None))
     }
 }
 
@@ -768,27 +778,30 @@ async fn scan_local_backup(
     dest: &Path,
     read_only: bool,
     policy: Option<&SourceScanPolicy<'_>>,
-) -> Result<ParsedTrack> {
+) -> Result<ScannedTrack> {
     if read_only {
-        return local::scan_file(dest, true);
+        return local::scan_file(dest, true).map(ScannedTrack::unguarded);
     }
     if let Some(policy) = policy {
         match library_source::guard_source_mutation(policy.pool, policy.source, policy.master_key)
             .await
         {
-            Ok(_guard) => return local::scan_file(dest, false),
+            Ok(guard) => {
+                return local::scan_file(dest, false)
+                    .map(|track| ScannedTrack::guarded(track, guard));
+            }
             Err(library_source::SourceMutationError::ReadOnly(_)) => {
-                return local::scan_file(dest, true);
+                return local::scan_file(dest, true).map(ScannedTrack::unguarded);
             }
             Err(e) => return Err(e.into()),
         }
     }
-    local::scan_file(dest, false)
+    local::scan_file(dest, false).map(ScannedTrack::unguarded)
 }
 
-async fn scan_after_read_only_refusal(dest: &Path) -> Result<ParsedTrack> {
+async fn scan_after_read_only_refusal(dest: &Path) -> Result<ScannedTrack> {
     if dest.is_file() {
-        local::scan_file(dest, true)
+        local::scan_file(dest, true).map(ScannedTrack::unguarded)
     } else {
         anyhow::bail!(
             "tawai read-only scan has no local backup at {}",
@@ -1204,7 +1217,7 @@ impl TawaiParser {
                 .scan_file(_url, urls, p, None, read_only, None, &None)
                 .await
             {
-                Ok(t) => tracks.push(t),
+                Ok(t) => tracks.push(t.track),
                 Err(e) => logger::warn(&format!("tawai scan_paths skip {}: {}", p, e)),
             }
         }
@@ -1230,14 +1243,14 @@ impl TawaiParser {
         read_only: bool,
         policy: Option<&SourceScanPolicy<'_>>,
         log_tx: &Option<LogSender>,
-    ) -> Result<ParsedTrack> {
+    ) -> Result<ScannedTrack> {
         let dest = Path::new(file_path);
         let expected_delete_epoch = policy.map(|p| source_delete_epoch(&p.source.id));
         if read_only {
             if !dest.is_file() {
                 anyhow::bail!("tawai read-only scan has no local backup at {file_path}");
             }
-            return local::scan_file(dest, true);
+            return local::scan_file(dest, true).map(ScannedTrack::unguarded);
         }
         let resolved = match track_id {
             Some(id) => resolve_remote_track(None, &self.client, urls, Some(id), None).await,
@@ -1252,7 +1265,7 @@ impl TawaiParser {
                     if !dest.is_file() {
                         let mut staged = StagedDownload::new(dest);
                         download_track(&self.client, &conn, &rt, staged.path(), log_tx).await?;
-                        match commit_staged_download(
+                        let guard = match commit_staged_download(
                             policy,
                             &mut staged,
                             dest,
@@ -1260,11 +1273,16 @@ impl TawaiParser {
                         )
                         .await?
                         {
-                            CommitStagedOutcome::Committed => {}
+                            CommitStagedOutcome::Committed(guard) => guard,
                             CommitStagedOutcome::ReadOnly => {
                                 return scan_after_read_only_refusal(dest).await;
                             }
-                        }
+                        };
+                        let track = local::scan_file(dest, false)?;
+                        return Ok(match guard {
+                            Some(guard) => ScannedTrack::guarded(track, guard),
+                            None => ScannedTrack::unguarded(track),
+                        });
                     }
                     return scan_local_backup(dest, read_only, policy).await;
                 };
@@ -1280,7 +1298,11 @@ impl TawaiParser {
                         if let Ok(local_hash) = local::hash_file(dest) {
                             last_local_hash = Some(local_hash.clone());
                             if local_hash.eq_ignore_ascii_case(remote_hash) {
-                                return Ok(tawai_track_to_parsed(&rt, dest, &local_hash));
+                                return Ok(ScannedTrack::unguarded(tawai_track_to_parsed(
+                                    &rt,
+                                    dest,
+                                    &local_hash,
+                                )));
                             }
                         }
                     }
@@ -1298,8 +1320,12 @@ impl TawaiParser {
                     match commit_staged_download(policy, &mut staged, dest, expected_delete_epoch)
                         .await?
                     {
-                        CommitStagedOutcome::Committed => {
-                            return Ok(tawai_track_to_parsed(&rt, dest, &staged_hash));
+                        CommitStagedOutcome::Committed(guard) => {
+                            let track = tawai_track_to_parsed(&rt, dest, &staged_hash);
+                            return Ok(match guard {
+                                Some(guard) => ScannedTrack::guarded(track, guard),
+                                None => ScannedTrack::unguarded(track),
+                            });
                         }
                         CommitStagedOutcome::ReadOnly => {
                             return scan_after_read_only_refusal(dest).await;
@@ -2652,6 +2678,129 @@ mod tests {
         drop(staged);
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"original-backup");
         assert!(!temp_path.exists(), "staged download must be removed");
+    }
+
+    #[tokio::test]
+    async fn staged_download_commit_keeps_guard_held_for_catalog_insert() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0xADu8; 32]);
+        let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
+        let id = crate::db::library_source::add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let dest = dir.path().join("track.wav");
+        let mut staged = StagedDownload::new(&dest);
+        std::fs::write(staged.path(), b"replacement-download").expect("write staged");
+        let policy = SourceScanPolicy {
+            pool: &pool,
+            master_key: &mk,
+            source: &source,
+        };
+
+        let CommitStagedOutcome::Committed(Some(guard)) =
+            commit_staged_download(Some(&policy), &mut staged, &dest, None)
+                .await
+                .expect("commit")
+        else {
+            panic!("commit must eventually return the mutation guard");
+        };
+        assert_eq!(
+            std::fs::read(&dest).expect("read dest"),
+            b"replacement-download"
+        );
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            crate::db::library_source::lock_source_mutation(&source.id),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "guard must stay held after commit returns"
+        );
+        drop(guard);
+        let acquired = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::db::library_source::lock_source_mutation(&source.id),
+        )
+        .await;
+        assert!(acquired.is_ok(), "guard must be released when dropped");
+    }
+
+    #[tokio::test]
+    async fn local_backup_scan_returns_source_guard() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0xAEu8; 32]);
+        let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
+        let id = crate::db::library_source::add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, wav_bytes(1)).expect("write wav");
+        let policy = SourceScanPolicy {
+            pool: &pool,
+            master_key: &mk,
+            source: &source,
+        };
+        let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+
+        let scanned = parser
+            .scan_file(
+                "",
+                &[],
+                &as_string(&path),
+                None,
+                false,
+                Some(&policy),
+                &None,
+            )
+            .await
+            .expect("local backup scan");
+        assert!(
+            scanned.source_guard.is_some(),
+            "writable local scan must return its guard"
+        );
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            crate::db::library_source::lock_source_mutation(&source.id),
+        )
+        .await;
+        assert!(blocked.is_err(), "scan guard must stay held on return");
+        drop(scanned);
+        let acquired = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::db::library_source::lock_source_mutation(&source.id),
+        )
+        .await;
+        assert!(acquired.is_ok(), "scan guard must be released on drop");
     }
 
     #[tokio::test]

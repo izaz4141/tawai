@@ -665,7 +665,10 @@ pub async fn run_scan(
                 }
             };
 
-            let mut track = match parser
+            let libsources::ScannedTrack {
+                mut track,
+                source_guard,
+            } = match parser
                 .scan_file(
                     &url,
                     source_urls,
@@ -742,21 +745,26 @@ pub async fn run_scan(
             scanned_count += 1;
 
             let outcome = {
-                let _source_guard =
-                    match library_source::guard_source_identity(pool, &source, master_key).await {
-                        Ok(guard) => guard,
-                        Err(e) => {
-                            stream_log(
-                                &log_tx,
-                                "WARN",
-                                format!(
-                                    "Skipping insert for replaced or removed source '{}': {}",
-                                    source.name, e
-                                ),
-                            );
-                            continue;
+                let _source_guard = match source_guard {
+                    Some(guard) => guard,
+                    None => {
+                        match library_source::guard_source_identity(pool, &source, master_key).await
+                        {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                stream_log(
+                                    &log_tx,
+                                    "WARN",
+                                    format!(
+                                        "Skipping insert for replaced or removed source '{}': {}",
+                                        source.name, e
+                                    ),
+                                );
+                                continue;
+                            }
                         }
-                    };
+                    }
+                };
 
                 // Replacement re-provision: drop the stale row by its federated id
                 // first, so the path stays unique and the old fingerprint can't
