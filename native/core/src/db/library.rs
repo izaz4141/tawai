@@ -1057,12 +1057,15 @@ pub async fn delete_track_expecting_instance(
             _ => {}
         }
 
-        let guard = match super::library_source::guard_source_mutation(
+        let guard = match super::library_source::authorize_source_mutation(
             pool,
             &peer_source,
+            user_id,
             master_key,
+            super::library_source::SourceAccessMode::Write,
         )
         .await
+        .map(|authorized| authorized.into_guard())
         {
             Ok(guard) => guard,
             Err(e) => {
