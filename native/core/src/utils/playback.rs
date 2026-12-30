@@ -17,6 +17,31 @@ pub struct PlayTrackResult {
     pub error: Option<String>,
 }
 
+pub fn spawn_scrobble(
+    client: reqwest::Client,
+    pool: &DatabasePool,
+    lb_token: String,
+    track: TrackInfo,
+    history_id: Option<String>,
+) {
+    let pool = match pool {
+        DatabasePool::Sqlite(p) => DatabasePool::Sqlite(p.clone()),
+        DatabasePool::Postgres(p) => DatabasePool::Postgres(p.clone()),
+    };
+    tokio::spawn(async move {
+        match crate::discovery::listenbrainz::scrobble(&client, &lb_token, &track).await {
+            Ok(()) => {
+                if let Some(hid) = history_id
+                    && let Err(e) = crate::db::history::mark_scrobbled(&pool, &hid).await
+                {
+                    logger::error(&format!("mark scrobbled failed: {e}"));
+                }
+            }
+            Err(e) => logger::error(&format!("scrobble failed: {e}")),
+        }
+    });
+}
+
 /// Resolve a track's playable source URL.
 ///
 /// `context` is the live app context handle: sources that derive paths from

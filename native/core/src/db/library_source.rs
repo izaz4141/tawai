@@ -6,9 +6,58 @@ use anyhow::Result;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::db::database::DatabasePool;
+use crate::error::{AppError, CODE_READ_ONLY, CODE_SOURCE_NOT_FOUND, CODE_SOURCE_REPLACED};
 use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
+
+pub(super) type LibrarySourceRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+);
+
+pub(super) fn library_source_from_row(
+    row: LibrarySourceRow,
+    master_key: &KeyBytes,
+) -> LibrarySourceInfo {
+    let (
+        id,
+        source_type,
+        urls_json,
+        name,
+        owner_id,
+        access_rule,
+        last_sync_at,
+        created_at,
+        updated_at,
+        rules_json,
+    ) = row;
+    let rules = SourceRules::parse_for(&source_type, &rules_json);
+    let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+    LibrarySourceInfo {
+        id,
+        source_type,
+        urls: urls
+            .into_iter()
+            .map(|u| crate::libsources::tawai::decrypt_url(&u, master_key))
+            .collect(),
+        name,
+        last_sync_at,
+        owner_id,
+        access_rule,
+        rules,
+        created_at,
+        updated_at,
+    }
+}
 
 pub struct ResolvedTagWriteTarget {
     pub canonical_path: PathBuf,
@@ -53,34 +102,6 @@ pub async fn lock_source_mutation(source_id: &str) -> OwnedMutexGuard<()> {
     source_mutation_lock(source_id).lock_owned().await
 }
 
-#[derive(Debug)]
-pub enum SourceMutationError {
-    NotFound(String),
-    ReadOnly(String),
-    Replaced(String),
-    Db(anyhow::Error),
-}
-
-impl std::fmt::Display for SourceMutationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(message) | Self::ReadOnly(message) | Self::Replaced(message) => {
-                write!(f, "{message}")
-            }
-            Self::Db(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for SourceMutationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Db(e) => Some(e.as_ref()),
-            _ => None,
-        }
-    }
-}
-
 pub struct SourceMutationGuard {
     _guard: OwnedMutexGuard<()>,
     source: LibrarySourceInfo,
@@ -100,25 +121,22 @@ pub async fn guard_source_identity(
     pool: &DatabasePool,
     expected: &LibrarySourceInfo,
     master_key: &KeyBytes,
-) -> std::result::Result<SourceMutationGuard, SourceMutationError> {
+) -> std::result::Result<SourceMutationGuard, AppError> {
     let guard = lock_source_mutation(&expected.id).await;
     let current = get_source_by_id(pool, &expected.id, master_key)
-        .await
-        .map_err(SourceMutationError::Db)?
+        .await?
         .ok_or_else(|| {
-            SourceMutationError::NotFound(format!(
-                "library source '{}' no longer exists",
-                expected.id
-            ))
+            AppError::not_found(format!("library source '{}' no longer exists", expected.id))
+                .with_code(CODE_SOURCE_NOT_FOUND)
         })?;
     if current.source_type != expected.source_type
         || current.owner_id != expected.owner_id
         || current.created_at != expected.created_at
     {
-        return Err(SourceMutationError::Replaced(format!(
-            "library source '{}' was replaced",
-            expected.id
-        )));
+        return Err(
+            AppError::conflict(format!("library source '{}' was replaced", expected.id))
+                .with_code(CODE_SOURCE_REPLACED),
+        );
     }
     Ok(SourceMutationGuard {
         _guard: guard,
@@ -132,15 +150,81 @@ pub async fn guard_source_mutation(
     pool: &DatabasePool,
     expected: &LibrarySourceInfo,
     master_key: &KeyBytes,
-) -> std::result::Result<SourceMutationGuard, SourceMutationError> {
+) -> std::result::Result<SourceMutationGuard, AppError> {
     let guard = guard_source_identity(pool, expected, master_key).await?;
-    if guard.source.rules.read_only {
-        return Err(SourceMutationError::ReadOnly(format!(
-            "Library source '{}' is read-only",
-            guard.source.name
-        )));
-    }
+    ensure_source_writable(&guard.source)?;
     Ok(guard)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAccessMode {
+    Read,
+    Write,
+}
+
+pub struct AuthorizedSourceMutation {
+    guard: SourceMutationGuard,
+    role: String,
+}
+
+impl AuthorizedSourceMutation {
+    pub fn source(&self) -> &LibrarySourceInfo {
+        self.guard.source()
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub fn into_guard(self) -> SourceMutationGuard {
+        self.guard
+    }
+}
+
+pub fn ensure_source_access(
+    source: &LibrarySourceInfo,
+    user_id: &str,
+    role: &str,
+) -> std::result::Result<(), AppError> {
+    if can_access_source(&source.owner_id, user_id, role, &source.access_rule) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(format!(
+            "User {user_id} does not have access to library source '{}'",
+            source.name
+        )))
+    }
+}
+
+pub fn ensure_source_writable(source: &LibrarySourceInfo) -> std::result::Result<(), AppError> {
+    if source.rules.read_only {
+        Err(
+            AppError::forbidden(format!("Library source '{}' is read-only", source.name))
+                .with_code(CODE_READ_ONLY),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Lock a source, re-fetch its current identity, authorize `user_id`, and
+/// enforce editability for write mode.
+pub async fn authorize_source_mutation(
+    pool: &DatabasePool,
+    expected: &LibrarySourceInfo,
+    user_id: &str,
+    master_key: &KeyBytes,
+    mode: SourceAccessMode,
+) -> std::result::Result<AuthorizedSourceMutation, AppError> {
+    let guard = guard_source_identity(pool, expected, master_key).await?;
+    let role = super::account::get_user_role(pool, user_id)
+        .await?
+        .ok_or_else(|| AppError::forbidden(format!("User {user_id} not found")))?;
+    ensure_source_access(&guard.source, user_id, &role)?;
+    if mode == SourceAccessMode::Write {
+        ensure_source_writable(&guard.source)?;
+    }
+    Ok(AuthorizedSourceMutation { guard, role })
 }
 
 fn local_path_from_url(url: &str) -> Option<PathBuf> {
@@ -271,44 +355,6 @@ pub enum UpdateSourceOutcome {
     Conflict,
 }
 
-#[derive(Debug)]
-pub enum AddSourceError {
-    Duplicate { source_id: String },
-    Db(anyhow::Error),
-}
-
-impl std::fmt::Display for AddSourceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate { source_id } => {
-                write!(f, "duplicate source (already exists: {source_id})")
-            }
-            Self::Db(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for AddSourceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Duplicate { .. } => None,
-            Self::Db(e) => Some(e.as_ref()),
-        }
-    }
-}
-
-impl From<anyhow::Error> for AddSourceError {
-    fn from(e: anyhow::Error) -> Self {
-        Self::Db(e)
-    }
-}
-
-impl From<sqlx::Error> for AddSourceError {
-    fn from(e: sqlx::Error) -> Self {
-        Self::Db(e.into())
-    }
-}
-
 pub fn can_access_source(owner_id: &str, user_id: &str, role: &str, access_rule: &str) -> bool {
     if role == "admin" {
         return true;
@@ -356,7 +402,7 @@ pub async fn add_source(
     access_rule: &str,
     rules: &SourceRules,
     master_key: &KeyBytes,
-) -> std::result::Result<String, AddSourceError> {
+) -> std::result::Result<String, AppError> {
     let id = federated_source_id(source_type, urls);
     let _guard = match id.as_deref() {
         Some(id) => Some(lock_source_mutation(id).await),
@@ -1211,20 +1257,24 @@ mod tests {
         .await
         .expect("update read_only");
         assert_eq!(outcome, UpdateSourceOutcome::Updated);
-        assert!(matches!(
-            guard_source_mutation(&pool, &source, &mk).await,
-            Err(SourceMutationError::ReadOnly(_))
-        ));
+        let err = match guard_source_mutation(&pool, &source, &mk).await {
+            Ok(_) => panic!("read-only source must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(err.code(), crate::error::CODE_READ_ONLY);
 
         let current = get_source_by_id(&pool, &id, &mk)
             .await
             .expect("lookup")
             .expect("source");
         assert!(remove_source(&pool, &id).await.expect("remove"));
-        assert!(matches!(
-            guard_source_mutation(&pool, &current, &mk).await,
-            Err(SourceMutationError::NotFound(_))
-        ));
+        let err = match guard_source_mutation(&pool, &current, &mk).await {
+            Ok(_) => panic!("removed source must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::NotFound);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1299,10 +1349,12 @@ mod tests {
             .await
             .expect("bump created_at");
         }
-        assert!(matches!(
-            guard_source_mutation(&pool, &stale, &mk).await,
-            Err(SourceMutationError::Replaced(_))
-        ));
+        let err = match guard_source_mutation(&pool, &stale, &mk).await {
+            Ok(_) => panic!("replaced source must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_REPLACED);
     }
 
     #[tokio::test]
@@ -1360,5 +1412,150 @@ mod tests {
             .expect("lookup")
             .expect("source");
         assert!(current.rules.read_only);
+    }
+
+    #[tokio::test]
+    async fn authorize_source_mutation_rejects_inaccessible_user() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music-authorize-access-test".to_string()],
+            "Private",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let err = match authorize_source_mutation(
+            &pool,
+            &source,
+            "owner-2",
+            &mk,
+            SourceAccessMode::Write,
+        )
+        .await
+        {
+            Ok(_) => panic!("inaccessible user must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(
+            err.code(),
+            nadeko_core::error::ErrorKind::Forbidden.default_code()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_source_mutation_allows_read_but_rejects_write_on_read_only() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &["/tmp/music-authorize-read-only-test".to_string()],
+            "Read only",
+            "local",
+            "all",
+            &SourceRules {
+                read_only: true,
+                ..SourceRules::defaults_for("local")
+            },
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        let read =
+            authorize_source_mutation(&pool, &source, "owner-2", &mk, SourceAccessMode::Read).await;
+        assert!(read.is_ok());
+        drop(read);
+        let err = match authorize_source_mutation(
+            &pool,
+            &source,
+            "owner-2",
+            &mk,
+            SourceAccessMode::Write,
+        )
+        .await
+        {
+            Ok(_) => panic!("read-only source must reject writes"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(err.code(), crate::error::CODE_READ_ONLY);
+    }
+
+    #[tokio::test]
+    async fn authorize_source_mutation_rejects_removed_and_replaced_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let url = "tawai://host:8080?source_id=shared-auth&scheme=http".to_string();
+        let id = add_source(
+            &pool,
+            "owner-1",
+            &[url.clone()],
+            "Original",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let stale = get_source_by_id(&pool, &id, &mk)
+            .await
+            .expect("lookup")
+            .expect("source");
+        assert!(remove_source(&pool, &id).await.expect("remove"));
+        let err =
+            match authorize_source_mutation(&pool, &stale, "owner-1", &mk, SourceAccessMode::Write)
+                .await
+            {
+                Ok(_) => panic!("removed source must be rejected"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::NotFound);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_NOT_FOUND);
+
+        add_source(
+            &pool,
+            "owner-1",
+            &[url],
+            "Replacement",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("re-add source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "UPDATE library_sources SET created_at = '2099-01-01T00:00:00.000Z' WHERE id = 'shared-auth'",
+            )
+            .execute(p)
+            .await
+            .expect("bump created_at");
+        }
+        let err =
+            match authorize_source_mutation(&pool, &stale, "owner-1", &mk, SourceAccessMode::Write)
+                .await
+            {
+                Ok(_) => panic!("replaced source must be rejected"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_REPLACED);
     }
 }

@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, State},
     response::IntoResponse,
 };
-use tawai_core::db::{account, history, library};
+use tawai_core::db::{history, library};
 use tawai_core::discovery::listenbrainz;
 use tawai_core::signals::playback::{UpdateNowPlayingRequest, UpdateNowPlayingResponse};
 
@@ -26,29 +26,27 @@ pub async fn handle_update_now_playing(
     Extension(user_id): Extension<String>,
     Json(payload): Json<UpdateNowPlayingRequest>,
 ) -> impl IntoResponse {
-    let db = state.context.db().await;
-    let mk = match state.master_key() {
-        Ok(key) => key,
-        Err(status) => return status.into_response(),
-    };
-    let user = match account::get_user_by_id(db.pool(), &user_id, &mk).await {
-        Ok(u) => u,
-        Err(_) => {
+    let current = match state.current_user(&user_id).await {
+        Ok(current) => current,
+        Err(e) => {
             return (
-                axum::http::StatusCode::UNAUTHORIZED,
+                nadeko_server::error::status_code(e.kind()),
                 Json(UpdateNowPlayingResponse {
-                    id: payload.id,
+                    id: payload.id.clone(),
                     success: false,
                 }),
             )
                 .into_response();
         }
     };
+    let db = &current.db;
+    let mk = &current.mk;
+    let user = &current.user;
 
     match library::lookup_track_with_rules(db.pool(), &payload.track_id).await {
         Ok(Some((track, rules))) => {
             if rules.now_playing {
-                let token = history::get_listenbrainz_token(db.pool(), &user.id, &mk).await;
+                let token = history::get_listenbrainz_token(db.pool(), &user.id, mk).await;
                 if let Some(lb_token) = token {
                     let client = state.context.client().clone();
                     tokio::spawn(async move {

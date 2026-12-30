@@ -1,7 +1,7 @@
 use anyhow::Result;
 use sqlx::{Row, SqlitePool};
 
-use super::library::{AlbumWriteMeta, TrackTagMeta};
+use super::library::{AlbumWriteMeta, PlaybackTrackSnapshot, TrackTagMeta};
 use crate::audio::tags::{AudioTag, derive_sort_name};
 use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
@@ -78,7 +78,7 @@ pub async fn lookup_track_with_rules_and_record_playback(
     user_id: &str,
     track_id: &str,
     source: &str,
-) -> Result<Option<(TrackInfo, SourceRules, String, Option<String>)>> {
+) -> Result<Option<PlaybackTrackSnapshot>> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row = sqlx::query(
         r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
@@ -135,7 +135,12 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
         None
     };
     tx.commit().await?;
-    Ok(Some((info, rules, source_type, history_id)))
+    Ok(Some(PlaybackTrackSnapshot {
+        track: info,
+        rules,
+        source_type,
+        history_id,
+    }))
 }
 
 pub async fn lookup_track_by_file_path(
@@ -1831,11 +1836,12 @@ mod tests {
         let (_dir, pool) = sqlite_test_pool().await;
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, _, history_id) =
-            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
-                .await
-                .expect("record")
-                .expect("track");
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
         assert!(rules.record_history);
         assert!(history_id.is_some());
 
@@ -1850,11 +1856,12 @@ mod tests {
             .expect("delete old track");
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, _, history_id) =
-            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
-                .await
-                .expect("record")
-                .expect("track");
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
         assert!(!rules.record_history);
         assert!(history_id.is_none());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
@@ -1874,11 +1881,12 @@ mod tests {
             .expect("delete opted-out track");
         insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
 
-        let (_, rules, _, history_id) =
-            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
-                .await
-                .expect("record")
-                .expect("track");
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
         assert!(rules.record_history);
         assert!(history_id.is_some());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
@@ -1897,11 +1905,15 @@ mod tests {
             .await
             .expect("rename source");
 
-        let (_, rules, source_type, history_id) =
-            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "jellyfin")
-                .await
-                .expect("record")
-                .expect("track");
+        let PlaybackTrackSnapshot {
+            rules,
+            source_type,
+            history_id,
+            ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "jellyfin")
+            .await
+            .expect("record")
+            .expect("track");
         assert_eq!(source_type, "local");
         let history_source: String =
             sqlx::query_scalar("SELECT source FROM playback_history WHERE id = ?")
@@ -1921,11 +1933,15 @@ mod tests {
         .execute(&pool)
         .await
         .expect("switch catalog source to jellyfin");
-        let (_, rules, source_type, history_id) =
-            lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "Custom")
-                .await
-                .expect("record")
-                .expect("track");
+        let PlaybackTrackSnapshot {
+            rules,
+            source_type,
+            history_id,
+            ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "Custom")
+            .await
+            .expect("record")
+            .expect("track");
         assert_eq!(source_type, "jellyfin");
         assert!(history_id.is_some());
         assert!(!crate::libsources::rule::report_allows_scrobble(
@@ -1958,10 +1974,8 @@ mod tests {
         )
         .await
         .expect_err("mismatched source must fail");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::SourceConflict(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_MISMATCH);
         assert!(err.to_string().contains("not found in source"));
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
             .fetch_one(&pool)
@@ -1998,10 +2012,8 @@ mod tests {
         )
         .await
         .expect_err("read-only source must fail");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::ReadOnly(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(err.code(), crate::error::CODE_READ_ONLY);
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
             .fetch_one(&pool)
             .await
@@ -2169,10 +2181,8 @@ mod tests {
             .expect("delete timed out")
             .expect("delete task panicked");
         let err = result.expect_err("delete must not report success for a vanished track");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::NotFound(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::NotFound);
+        assert_eq!(err.code(), crate::error::CODE_TRACK_NOT_FOUND);
         assert!(file.exists());
     }
 
@@ -2368,10 +2378,8 @@ mod tests {
         )
         .await
         .expect_err("row cleanup failure must not report success");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
         assert!(!file.exists());
         let exists: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
@@ -2619,10 +2627,11 @@ mod tests {
             .expect("delete timed out")
             .expect("delete task panicked");
         let err = result.expect_err("revoked access must fail delete");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::Forbidden(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(
+            err.code(),
+            nadeko_core::error::ErrorKind::Forbidden.default_code()
+        );
         assert!(file.exists());
         let exists: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-shared'")
@@ -2671,10 +2680,8 @@ mod tests {
         )
         .await
         .expect_err("stale expected instance must be rejected");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::SourceConflict(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_MISMATCH);
         assert!(file.exists());
         let exists: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
@@ -2759,10 +2766,7 @@ mod tests {
         )
         .await
         .expect_err("local unlink failure must fail");
-        assert!(!matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
-        ));
+        assert_ne!(err.code(), crate::error::CODE_PARTIAL_DELETION);
         assert!(!err.to_string().contains("remote deletion succeeded"));
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
             .fetch_one(&pool)
@@ -2897,10 +2901,8 @@ mod tests {
         )
         .await
         .expect_err("later peer failure must report partial deletion");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
         let message = err.to_string();
         assert!(message.contains("Partial deletion"));
         assert!(message.contains("peer unavailable"));
@@ -3073,10 +3075,8 @@ mod tests {
             .expect("delete timed out")
             .expect("delete task panicked");
         let err = result.expect_err("read-only transition must reject local delete");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
         assert!(err.to_string().contains("Partial deletion"));
         assert!(err.to_string().contains("read-only"));
         assert!(file.exists());
@@ -3229,10 +3229,8 @@ mod tests {
             .expect("delete timed out")
             .expect("delete task panicked");
         let err = result.expect_err("replacement during peer delete must be preserved");
-        assert!(matches!(
-            err.downcast_ref::<crate::db::library::DeleteTrackError>(),
-            Some(crate::db::library::DeleteTrackError::PartialDeletion(_))
-        ));
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
         assert!(err.to_string().contains("replaced"));
         assert!(new_file.exists());
         let stored_path: Option<String> =

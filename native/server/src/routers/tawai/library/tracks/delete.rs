@@ -77,33 +77,7 @@ pub async fn handle_delete_track(
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => {
             tawai_core::utils::logger::error(&format!("delete track failed: {}", e));
-            let (status, code) = match e.downcast_ref::<library::DeleteTrackError>() {
-                Some(library::DeleteTrackError::NotFound(_)) => {
-                    (StatusCode::NOT_FOUND, "track_not_found")
-                }
-                Some(library::DeleteTrackError::Forbidden(_)) => {
-                    (StatusCode::FORBIDDEN, "forbidden")
-                }
-                Some(library::DeleteTrackError::ReadOnly(_)) => {
-                    (StatusCode::FORBIDDEN, "read_only")
-                }
-                Some(library::DeleteTrackError::SourceConflict(_)) => {
-                    (StatusCode::CONFLICT, "source_mismatch")
-                }
-                Some(library::DeleteTrackError::PartialDeletion(_)) => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "partial_deletion")
-                }
-                Some(library::DeleteTrackError::RemoteDeleteUnknown(_)) => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "remote_delete_unknown")
-                }
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-            };
-            let message = e.to_string();
-            (
-                status,
-                axum::Json(serde_json::json!({"error": message, "code": code})),
-            )
-                .into_response()
+            nadeko_server::error::ApiError::from(e).into_response()
         }
     }
 }

@@ -3,8 +3,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use nadeko_core::error::ErrorKind;
+use nadeko_server::error::status_code;
 use tawai_core::signals::account::{CreateAccountRequest, CreateAccountResponse};
-use tawai_core::utils::account::{AccountError, create_user};
+use tawai_core::utils::account::create_user;
 
 #[utoipa::path(
     post,
@@ -31,22 +33,9 @@ pub async fn handle_create_account(
 
     match create_user(&db, &mk, &payload).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(e) => match e.downcast_ref::<AccountError>() {
-            Some(AccountError::Unauthorized) => (
-                StatusCode::UNAUTHORIZED,
-                Json(CreateAccountResponse {
-                    id: payload.id,
-                    success: false,
-                    user_id: String::new(),
-                    username: payload.username,
-                    display_name: String::new(),
-                    role: String::new(),
-                    api_key: String::new().into(),
-                }),
-            )
-                .into_response(),
-            Some(AccountError::Conflict) => (
-                StatusCode::CONFLICT,
+        Err(e) => match e.kind() {
+            ErrorKind::Unauthorized | ErrorKind::Conflict => (
+                status_code(e.kind()),
                 Json(CreateAccountResponse {
                     id: payload.id,
                     success: false,

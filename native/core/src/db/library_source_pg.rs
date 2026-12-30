@@ -3,6 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::library_source::{TrackDeleteTarget, UpdateSourceOutcome};
+use crate::error::{AppError, CODE_DUPLICATE_SOURCE};
 use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
@@ -33,7 +34,7 @@ pub async fn add_source(
     rules: &SourceRules,
     master_key: &KeyBytes,
     explicit_id: Option<&str>,
-) -> std::result::Result<String, crate::db::library_source::AddSourceError> {
+) -> std::result::Result<String, AppError> {
     let urls = encrypt_urls(urls, master_key);
     let existing: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, urls FROM library_sources WHERE owner_id = $1 AND source_type = $2",
@@ -41,13 +42,15 @@ pub async fn add_source(
     .bind(user_id)
     .bind(source_type)
     .fetch_all(pool)
-    .await?;
+    .await
+    .map_err(crate::error::internal)?;
     for (existing_id, existing_urls_json) in existing {
         let existing_urls = parse_urls(&existing_urls_json);
         if urls.iter().any(|u| existing_urls.contains(u)) {
-            return Err(crate::db::library_source::AddSourceError::Duplicate {
-                source_id: existing_id,
-            });
+            return Err(AppError::conflict(format!(
+                "duplicate source (already exists: {existing_id})"
+            ))
+            .with_code(CODE_DUPLICATE_SOURCE));
         }
     }
 
@@ -59,11 +62,13 @@ pub async fn add_source(
                 sqlx::query_scalar("SELECT id FROM library_sources WHERE id = $1")
                     .bind(explicit_id)
                     .fetch_optional(pool)
-                    .await?;
+                    .await
+                    .map_err(crate::error::internal)?;
             if let Some(existing_id) = taken {
-                return Err(crate::db::library_source::AddSourceError::Duplicate {
-                    source_id: existing_id,
-                });
+                return Err(AppError::conflict(format!(
+                    "duplicate source (already exists: {existing_id})"
+                ))
+                .with_code(CODE_DUPLICATE_SOURCE));
             }
             explicit_id.to_string()
         }
@@ -82,7 +87,8 @@ pub async fn add_source(
     .bind(access_rule)
     .bind(&rules_json)
     .execute(pool)
-    .await?;
+    .await
+    .map_err(crate::error::internal)?;
     Ok(id)
 }
 
@@ -154,34 +160,7 @@ pub async fn list_all_sources(
 
     Ok(rows
         .into_iter()
-        .map(
-            |(
-                id,
-                source_type,
-                urls_json,
-                name,
-                owner_id,
-                access_rule,
-                last_sync_at,
-                created_at,
-                updated_at,
-                rules_json,
-            )| {
-                let rules = SourceRules::parse_for(&source_type, &rules_json);
-                LibrarySourceInfo {
-                    id,
-                    source_type,
-                    urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                    name,
-                    last_sync_at,
-                    owner_id,
-                    access_rule,
-                    rules,
-                    created_at,
-                    updated_at,
-                }
-            },
-        )
+        .map(|row| super::library_source::library_source_from_row(row, master_key))
         .collect())
 }
 
@@ -201,34 +180,7 @@ pub async fn get_source_by_id(
     .bind(source_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-            rules_json,
-        )| {
-            let rules = SourceRules::parse_for(&source_type, &rules_json);
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                rules,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
 pub async fn get_source_by_track_id(
@@ -267,34 +219,7 @@ pub async fn get_source_info_by_track_id(
     .bind(track_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-            rules_json,
-        )| {
-            let rules = SourceRules::parse_for(&source_type, &rules_json);
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                rules,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
 pub async fn get_track_delete_target(
@@ -330,23 +255,25 @@ pub async fn get_track_delete_target(
             updated_at,
             rules_json,
         )| {
-            let rules = SourceRules::parse_for(&source_type, &rules_json);
             TrackDeleteTarget {
                 file_path,
                 file_hash,
                 added_at,
-                source: LibrarySourceInfo {
-                    id,
-                    source_type,
-                    urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                    name,
-                    last_sync_at,
-                    owner_id,
-                    access_rule,
-                    rules,
-                    created_at,
-                    updated_at,
-                },
+                source: super::library_source::library_source_from_row(
+                    (
+                        id,
+                        source_type,
+                        urls_json,
+                        name,
+                        owner_id,
+                        access_rule,
+                        last_sync_at,
+                        created_at,
+                        updated_at,
+                        rules_json,
+                    ),
+                    master_key,
+                ),
             }
         },
     ))
@@ -382,34 +309,7 @@ pub async fn get_source_by_url_and_owner(
     .bind(owner_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-            rules_json,
-        )| {
-            let rules = SourceRules::parse_for(&source_type, &rules_json);
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                rules,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
 pub async fn upsert_source(

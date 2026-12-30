@@ -384,7 +384,7 @@ impl SourceParser {
                     {
                         Ok(guard) => local::scan_file(Path::new(file_path), false)
                             .map(|track| ScannedTrack::guarded(track, guard)),
-                        Err(crate::db::library_source::SourceMutationError::ReadOnly(_)) => {
+                        Err(e) if crate::error::is_read_only(&e) => {
                             local::scan_file(Path::new(file_path), true)
                                 .map(ScannedTrack::unguarded)
                         }

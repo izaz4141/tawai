@@ -252,13 +252,16 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
     let receiver = WriteFileTagsRequest::get_dart_signal_receiver();
     while let Some(signal_pack) = receiver.recv().await {
         let msg = signal_pack.message;
-        let requested_path = std::path::PathBuf::from(&msg.path);
+        let id = msg.id.clone();
+        let path = msg.path.clone();
+        let sync_database = msg.sync_database;
+        let clear_cover = msg.clear_cover;
 
         let mk = match master_key_or_log(&context) {
             Some(key) => key,
             None => {
                 WriteFileTagsResponse {
-                    id: msg.id,
+                    id,
                     success: false,
                     error: Some("Master key unavailable".to_string()),
                 }
@@ -267,47 +270,6 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
             }
         };
         let db = context.db().await;
-        let target = match tawai_core::db::library_source::resolve_tag_write_target(
-            db.pool(),
-            &requested_path,
-            &mk,
-        )
-        .await
-        {
-            Ok(target) => target,
-            Err(e) => {
-                logger::error(&format!(
-                    "failed to resolve tag write target for {}: {e}",
-                    msg.path
-                ));
-                WriteFileTagsResponse {
-                    id: msg.id,
-                    success: false,
-                    error: Some(e.to_string()),
-                }
-                .send_signal_to_dart();
-                continue;
-            }
-        };
-        let _source_guard = if let Some(source) = target.source.as_ref() {
-            match tawai_core::db::library_source::guard_source_mutation(db.pool(), source, &mk)
-                .await
-            {
-                Ok(guard) => Some(guard),
-                Err(e) => {
-                    WriteFileTagsResponse {
-                        id: msg.id,
-                        success: false,
-                        error: Some(e.to_string()),
-                    }
-                    .send_signal_to_dart();
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let path = target.canonical_path.clone();
 
         let tag = audio::tags::AudioTag {
             title: msg.title,
@@ -344,83 +306,34 @@ pub async fn handle_write_file_tags(context: Arc<AppContext>) {
             ..Default::default()
         };
 
-        match audio::tags::write_audio_tags(
+        match tawai_core::tools::tagging::write_file_tags(
+            db.pool(),
+            &mk,
+            context.client(),
+            Path::new(&path),
             &path,
             &tag,
-            audio::tags::TagWritePolicy::replace(msg.clear_cover),
-        ) {
+            tawai_core::tools::tagging::WriteFileTagsOptions {
+                sync_database,
+                clear_cover,
+                skip_mirror: false,
+                access: tawai_core::tools::tagging::TagWriteAccess::Internal,
+            },
+        )
+        .await
+        {
             Ok(()) => {
-                // The write already succeeded; a DB sync failure must not fail
-                // the save. This mirrors the file on disk into the library row
-                // so the library does not wait for a rescan.
-                if msg.sync_database {
-                    let db = context.db().await;
-                    let sync_path = target.catalog_file_path.as_deref().unwrap_or(&msg.path);
-                    let track_id = target.track_id.as_deref();
-                    let sync_ok = if let Some(track_id) = track_id {
-                        match library::update_track_tags_from_audio_tag(
-                            db.pool(),
-                            track_id,
-                            sync_path,
-                            &tag,
-                            msg.clear_cover,
-                        )
-                        .await
-                        {
-                            Ok(true) => true,
-                            Ok(false) => {
-                                logger::warn(&format!(
-                                    "skipped library row sync after tag write for {}: track row changed",
-                                    sync_path
-                                ));
-                                false
-                            }
-                            Err(e) => {
-                                logger::warn(&format!(
-                                    "failed to sync library row after tag write for {}: {e}",
-                                    sync_path
-                                ));
-                                false
-                            }
-                        }
-                    } else {
-                        true
-                    };
-                    if sync_ok
-                        && let Some(track_id) = track_id
-                        && let Ok(hash) = tawai_core::libsources::local::hash_file(&path)
-                    {
-                        match library::update_file_hash_by_track_path(
-                            db.pool(),
-                            track_id,
-                            sync_path,
-                            &hash,
-                        )
-                        .await
-                        {
-                            Ok(true) => {}
-                            Ok(false) => logger::warn(&format!(
-                                "skipped file_hash update after tag write for {}: track row changed",
-                                sync_path
-                            )),
-                            Err(e) => logger::warn(&format!(
-                                "failed to update stored file_hash after tag write for {}: {e}",
-                                sync_path
-                            )),
-                        }
-                    }
-                }
                 WriteFileTagsResponse {
-                    id: msg.id,
+                    id,
                     success: true,
                     error: None,
                 }
                 .send_signal_to_dart();
             }
             Err(e) => {
-                logger::error(&format!("write_audio_tags failed: {e}"));
+                logger::error(&format!("write file tags failed: {e}"));
                 WriteFileTagsResponse {
-                    id: msg.id,
+                    id,
                     success: false,
                     error: Some(e.to_string()),
                 }

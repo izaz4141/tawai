@@ -764,9 +764,7 @@ async fn commit_staged_download(
                 staged.mark_committed();
                 Ok(CommitStagedOutcome::Committed(Some(guard)))
             }
-            Err(library_source::SourceMutationError::ReadOnly(_)) => {
-                Ok(CommitStagedOutcome::ReadOnly)
-            }
+            Err(e) if crate::error::is_read_only(&e) => Ok(CommitStagedOutcome::ReadOnly),
             Err(e) => Err(e.into()),
         }
     } else {
@@ -792,7 +790,7 @@ async fn scan_local_backup(
                 return local::scan_file(dest, false)
                     .map(|track| ScannedTrack::guarded(track, guard));
             }
-            Err(library_source::SourceMutationError::ReadOnly(_)) => {
+            Err(e) if crate::error::is_read_only(&e) => {
                 return local::scan_file(dest, true).map(ScannedTrack::unguarded);
             }
             Err(e) => return Err(e.into()),
@@ -1539,7 +1537,7 @@ async fn delete_track_from_peer(
         return Ok(PeerDeleteOutcome::Deleted);
     }
     if status == reqwest::StatusCode::NOT_FOUND {
-        if delete_error_code(&text).as_deref() == Some("track_not_found") {
+        if delete_error_code(&text).as_deref() == Some(crate::error::CODE_TRACK_NOT_FOUND) {
             let still_listed = fetch_peer_track(client, peer, track_id)
                 .await
                 .map_err(|e| anyhow::Error::new(PeerDeleteFailure::unknown(e)))?;
@@ -1561,7 +1559,7 @@ async fn delete_track_from_peer(
         ))
         .into());
     }
-    if delete_error_code(&text).as_deref() == Some("partial_deletion") {
+    if delete_error_code(&text).as_deref() == Some(crate::error::CODE_PARTIAL_DELETION) {
         return Err(PeerDeleteFailure::unknown(anyhow::anyhow!(
             "tawai remote delete for {} on {} reported partial deletion: {} {}",
             track_id,
@@ -3111,8 +3109,9 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(
-            err.downcast_ref::<library_source::SourceMutationError>(),
-            Some(library_source::SourceMutationError::NotFound(_))
+            err.downcast_ref::<crate::error::AppError>(),
+            Some(error) if error.kind() == nadeko_core::error::ErrorKind::NotFound
+                && error.code() == crate::error::CODE_SOURCE_NOT_FOUND
         ));
         drop(staged);
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"original-backup");

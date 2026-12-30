@@ -8,7 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use tawai_core::{
-    db::{account, library},
+    db::library,
     signals::identify::{
         ApplyIdentificationRequest, ApplyIdentificationResponse, ListUnidentifiedTracksRequest,
         ListUnidentifiedTracksResponse,
@@ -98,30 +98,27 @@ pub async fn handle_apply_identification(
     Extension(user_id): Extension<String>,
     Json(body): Json<ApplyIdentificationRequest>,
 ) -> impl IntoResponse {
-    let db = state.context.db().await;
-    let mk = match state.master_key() {
-        Ok(key) => key,
-        Err(status) => return status.into_response(),
-    };
-    let cfg = state.context.cfg().await;
-    let pattern = tawai_core::tools::rename::naming_pattern_from_config(cfg.as_ref());
-
-    let user = match account::get_user_by_id(db.pool(), &user_id, &mk).await {
-        Ok(u) => u,
-        Err(_) => {
+    let current = match state.current_user(&user_id).await {
+        Ok(current) => current,
+        Err(e) => {
             return (
-                StatusCode::UNAUTHORIZED,
+                nadeko_server::error::status_code(e.kind()),
                 Json(ApplyIdentificationResponse {
                     id: body.id,
                     track_id: body.track_id.clone(),
                     success: false,
-                    error: Some("User not found".to_string()),
+                    error: Some(e.to_string()),
                     new_file_path: None,
                 }),
             )
                 .into_response();
         }
     };
+    let db = &current.db;
+    let mk = &current.mk;
+    let user = &current.user;
+    let cfg = state.context.cfg().await;
+    let pattern = tawai_core::tools::rename::naming_pattern_from_config(cfg.as_ref());
 
     let params = tawai_core::utils::identify::ApplyIdentificationParams {
         track_id: body.track_id.clone(),
@@ -166,7 +163,7 @@ pub async fn handle_apply_identification(
         &user.id,
         &user.role,
         &params,
-        &mk,
+        mk,
         &pattern,
         state.context.client(),
         Arc::downgrade(&state.context),

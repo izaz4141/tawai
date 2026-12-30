@@ -443,19 +443,16 @@ async fn apply_rename_row(
     let source = crate::db::library_source::get_source_by_id(pool, &row.source_id, master_key)
         .await?
         .ok_or_else(|| anyhow::anyhow!("library source not found"))?;
-    let guard = crate::db::library_source::guard_source_mutation(pool, &source, master_key).await?;
-    let fresh = guard.source();
-    let current_role = crate::db::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("user {user_id} not found"))?;
-    if !crate::db::library_source::can_access_source(
-        &fresh.owner_id,
+    let guard = crate::db::library_source::authorize_source_mutation(
+        pool,
+        &source,
         user_id,
-        &current_role,
-        &fresh.access_rule,
-    ) {
-        anyhow::bail!("no access to source");
-    }
+        master_key,
+        crate::db::library_source::SourceAccessMode::Write,
+    )
+    .await?
+    .into_guard();
+    let fresh = guard.source();
 
     let current = fetch_rename_track_by_id(pool, &row.track_id)
         .await?
@@ -723,6 +720,7 @@ const SQ_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.source_id, t.
     COALESCE(a.title, '') AS album_title,
     t.track_num, t.disc_num, a.date, a.disambiguation, a.total_discs,
     ls.urls AS source_urls,
+    ls.source_type AS source_type,
     COALESCE(ls.owner_id, '') AS source_owner_id,
     COALESCE(ls.access_rule, '') AS source_access_rule,
     COALESCE(ls.rules, '{}') AS source_rules,
@@ -743,6 +741,7 @@ const PG_RENAME_TRACK_SELECT: &str = r#"SELECT t.id AS track_id, t.source_id, t.
     COALESCE(a.title, '') AS album_title,
     t.track_num, t.disc_num, a.date, a.disambiguation, a.total_discs,
     ls.urls::text AS source_urls,
+    ls.source_type AS source_type,
     COALESCE(ls.owner_id, '') AS source_owner_id,
     COALESCE(ls.access_rule, '') AS source_access_rule,
     COALESCE(ls.rules, '{}') AS source_rules,
@@ -859,7 +858,10 @@ pub(crate) fn rename_track_from_sq_row(row: &sqlx::sqlite::SqliteRow) -> RenameT
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
         source_access_rule: row.get("source_access_rule"),
-        source_rules: SourceRules::parse_for("local", &row.get::<String, _>("source_rules")),
+        source_rules: SourceRules::parse_for(
+            &row.get::<String, _>("source_type"),
+            &row.get::<String, _>("source_rules"),
+        ),
         title: row.get("title"),
         artist: row.get("artist_name"),
         album_artist: row.get("album_artist"),
@@ -889,7 +891,10 @@ pub(crate) fn rename_track_from_pg_row(row: &sqlx::postgres::PgRow) -> RenameTra
         urls: parse_urls(row.get("source_urls")),
         source_owner_id: row.get("source_owner_id"),
         source_access_rule: row.get("source_access_rule"),
-        source_rules: SourceRules::parse_for("local", &row.get::<String, _>("source_rules")),
+        source_rules: SourceRules::parse_for(
+            &row.get::<String, _>("source_type"),
+            &row.get::<String, _>("source_rules"),
+        ),
         title: row.get("title"),
         artist: row.get("artist_name"),
         album_artist: row.get("album_artist"),

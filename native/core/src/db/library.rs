@@ -2,6 +2,10 @@ use std::sync::Weak;
 
 use crate::app_context::AppContext;
 use crate::db::database::DatabasePool;
+use crate::error::{
+    AppError, CODE_PARTIAL_DELETION, CODE_REMOTE_DELETE_UNKNOWN, CODE_SOURCE_MISMATCH,
+    CODE_TRACK_NOT_FOUND,
+};
 use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::master_key::KeyBytes;
@@ -56,6 +60,14 @@ pub async fn lookup_track(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaybackTrackSnapshot {
+    pub track: TrackInfo,
+    pub rules: SourceRules,
+    pub source_type: String,
+    pub history_id: Option<String>,
+}
+
 #[tracing::instrument(
     name = "db.library.lookup_track_with_rules",
     skip_all,
@@ -86,7 +98,7 @@ pub async fn lookup_track_with_rules_and_record_playback(
     user_id: &str,
     track_id: &str,
     source: &str,
-) -> anyhow::Result<Option<(TrackInfo, SourceRules, String, Option<String>)>> {
+) -> anyhow::Result<Option<PlaybackTrackSnapshot>> {
     match pool {
         DatabasePool::Sqlite(p) => {
             super::library_sq::lookup_track_with_rules_and_record_playback(
@@ -817,51 +829,28 @@ pub async fn delete_tracks_by_source_id(
     }
 }
 
-#[derive(Debug)]
-pub enum DeleteTrackError {
-    NotFound(String),
-    Forbidden(String),
-    ReadOnly(String),
-    SourceConflict(String),
-    PartialDeletion(String),
-    RemoteDeleteUnknown(String),
-}
-
-impl std::fmt::Display for DeleteTrackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(message)
-            | Self::Forbidden(message)
-            | Self::ReadOnly(message)
-            | Self::SourceConflict(message)
-            | Self::PartialDeletion(message)
-            | Self::RemoteDeleteUnknown(message) => write!(f, "{message}"),
-        }
-    }
-}
-
-impl std::error::Error for DeleteTrackError {}
-
 fn partial_deletion_error(
     track_id: &str,
     source: &crate::signals::library::LibrarySourceInfo,
     cause: impl std::fmt::Display,
-) -> anyhow::Error {
-    anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+) -> AppError {
+    AppError::internal(format!(
         "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but deletion did not complete: {cause}",
         source.name
-    )))
+    ))
+    .with_code(CODE_PARTIAL_DELETION)
 }
 
 fn partial_absent_deletion_error(
     track_id: &str,
     source: &crate::signals::library::LibrarySourceInfo,
     cause: impl std::fmt::Display,
-) -> anyhow::Error {
-    anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+) -> AppError {
+    AppError::internal(format!(
         "Partial deletion for track '{track_id}' from source '{}': remote copies were confirmed absent but deletion did not complete: {cause}",
         source.name
-    )))
+    ))
+    .with_code(CODE_PARTIAL_DELETION)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -883,56 +872,31 @@ fn validate_expected_instance(
     track_id: &str,
     expected: Option<&ExpectedTrackInstance>,
     target: &super::library_source::TrackDeleteTarget,
-) -> anyhow::Result<()> {
+) -> Result<(), AppError> {
     if let Some(expected) = expected
         && !expected.matches(target)
     {
-        return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(
-            format!("Track {track_id} instance changed before deletion"),
-        )));
+        return Err(AppError::conflict(format!(
+            "Track {track_id} instance changed before deletion"
+        ))
+        .with_code(CODE_SOURCE_MISMATCH));
     }
     Ok(())
 }
 
-/// Revalidate the caller, source rules, and track row while the source
-/// mutation guard is held.
+/// Revalidate the track row belongs to the guarded source.
 async fn validate_track_delete_state(
     pool: &DatabasePool,
     source: &crate::signals::library::LibrarySourceInfo,
-    user_id: &str,
     track_id: &str,
     master_key: &KeyBytes,
-) -> anyhow::Result<super::library_source::TrackDeleteTarget> {
-    let role = super::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-                "User {user_id} not found"
-            )))
-        })?;
-    if !super::library_source::can_access_source(
-        &source.owner_id,
-        user_id,
-        &role,
-        &source.access_rule,
-    ) {
-        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-            "User {user_id} does not have access to track {track_id}"
-        ))));
-    }
-    if source.rules.read_only {
-        return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(format!(
-            "Library source '{}' is read-only",
-            source.name
-        ))));
-    }
+) -> Result<super::library_source::TrackDeleteTarget, AppError> {
     super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
         .filter(|target| target.source.id == source.id)
         .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::NotFound(format!(
-                "Track {track_id} not found or has no source"
-            )))
+            AppError::not_found(format!("Track {track_id} not found or has no source"))
+                .with_code(CODE_TRACK_NOT_FOUND)
         })
 }
 
@@ -957,7 +921,7 @@ pub async fn delete_track(
     propagate: bool,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
-) -> anyhow::Result<()> {
+) -> Result<(), AppError> {
     delete_track_expecting_instance(
         pool,
         client,
@@ -983,69 +947,40 @@ pub async fn delete_track_expecting_instance(
     propagate: bool,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
-) -> anyhow::Result<()> {
+) -> Result<(), AppError> {
     let initial_target = super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
         .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::NotFound(format!(
-                "Track {track_id} not found or has no source"
-            )))
+            AppError::not_found(format!("Track {track_id} not found or has no source"))
+                .with_code(CODE_TRACK_NOT_FOUND)
         })?;
     validate_expected_instance(track_id, expected_instance, &initial_target)?;
     let initial_source = initial_target.source;
     if let Some(expected_source_id) = expected_source_id
         && initial_source.id != expected_source_id
     {
-        return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(
-            format!("Track {track_id} not found in source {expected_source_id}"),
-        )));
+        return Err(AppError::conflict(format!(
+            "Track {track_id} not found in source {expected_source_id}"
+        ))
+        .with_code(CODE_SOURCE_MISMATCH));
     }
 
-    let role = super::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-                "User {user_id} not found"
-            )))
-        })?;
-
-    if !super::library_source::can_access_source(
-        &initial_source.owner_id,
+    let authorized = super::library_source::authorize_source_mutation(
+        pool,
+        &initial_source,
         user_id,
-        &role,
-        &initial_source.access_rule,
-    ) {
-        return Err(anyhow::Error::new(DeleteTrackError::Forbidden(format!(
-            "User {user_id} does not have access to track {track_id}"
-        ))));
-    }
+        master_key,
+        super::library_source::SourceAccessMode::Write,
+    )
+    .await?;
+    let mut source = authorized.source().clone();
+    let parser = crate::libsources::get_parser(&source.source_type, client.clone(), context);
 
-    if initial_source.rules.read_only {
-        return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(format!(
-            "Library source '{}' is read-only",
-            initial_source.name
-        ))));
-    }
-
-    let parser =
-        crate::libsources::get_parser(&initial_source.source_type, client.clone(), context);
-
-    let mutation_guard =
-        match super::library_source::guard_source_mutation(pool, &initial_source, master_key).await
-        {
-            Ok(guard) => guard,
-            Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
-                return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
-            }
-            Err(e) => return Err(e.into()),
-        };
-    let mut source = mutation_guard.source().clone();
-    let mut target =
-        validate_track_delete_state(pool, &source, user_id, track_id, master_key).await?;
+    let mut mutation_guard = Some(authorized.into_guard());
+    let mut target = validate_track_delete_state(pool, &source, track_id, master_key).await?;
     validate_expected_instance(track_id, expected_instance, &target)?;
     let forward_remote = propagate && source.rules.propagate_deletes;
 
-    let mut mutation_guard = Some(mutation_guard);
     let mut remote_deleted = false;
     if forward_remote && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
         let peer_source = source.clone();
@@ -1075,12 +1010,11 @@ pub async fn delete_track_expecting_instance(
                                 return Err(partial_deletion_error(track_id, &peer_source, e));
                             }
                             if progress.is_some_and(|err| err.outcome_unknown()) {
-                                return Err(anyhow::Error::new(
-                                    DeleteTrackError::RemoteDeleteUnknown(format!(
-                                        "Remote deletion outcome for track '{track_id}' from source '{}' is unknown; recheck peer state: {e}",
-                                        peer_source.name
-                                    )),
-                                ));
+                                return Err(AppError::internal(format!(
+                                    "Remote deletion outcome for track '{track_id}' from source '{}' is unknown; recheck peer state: {e}",
+                                    peer_source.name
+                                ))
+                                .with_code(CODE_REMOTE_DELETE_UNKNOWN));
                             }
                             if progress.is_some_and(|err| err.completed_absent() > 0) {
                                 return Err(partial_absent_deletion_error(
@@ -1089,7 +1023,7 @@ pub async fn delete_track_expecting_instance(
                                     e,
                                 ));
                             }
-                            return Err(e);
+                            return Err(e.into());
                         }
                     }
                 }
@@ -1131,30 +1065,23 @@ pub async fn delete_track_expecting_instance(
         .await
         {
             Ok(guard) => guard,
-            Err(super::library_source::SourceMutationError::ReadOnly(message)) => {
-                if remote_deleted {
-                    return Err(partial_deletion_error(track_id, &peer_source, message));
-                }
-                return Err(anyhow::Error::new(DeleteTrackError::ReadOnly(message)));
-            }
             Err(e) => {
                 if remote_deleted {
                     return Err(partial_deletion_error(track_id, &peer_source, e));
                 }
-                return Err(e.into());
+                return Err(e);
             }
         };
         source = guard.source().clone();
-        target =
-            match validate_track_delete_state(pool, &source, user_id, track_id, master_key).await {
-                Ok(target) => target,
-                Err(e) => {
-                    if remote_deleted {
-                        return Err(partial_deletion_error(track_id, &source, e));
-                    }
-                    return Err(e);
+        target = match validate_track_delete_state(pool, &source, track_id, master_key).await {
+            Ok(target) => target,
+            Err(e) => {
+                if remote_deleted {
+                    return Err(partial_deletion_error(track_id, &source, e));
                 }
-            };
+                return Err(e);
+            }
+        };
         if let Err(e) = validate_expected_instance(track_id, expected_instance, &target) {
             if remote_deleted {
                 return Err(partial_deletion_error(track_id, &source, e));
@@ -1169,14 +1096,14 @@ pub async fn delete_track_expecting_instance(
             if remote_deleted {
                 return Err(partial_deletion_error(track_id, &source, cause));
             }
-            return Err(anyhow::Error::new(DeleteTrackError::SourceConflict(cause)));
+            return Err(AppError::conflict(cause).with_code(CODE_SOURCE_MISMATCH));
         }
         mutation_guard = Some(guard);
     }
 
     let _mutation_guard = mutation_guard.expect("guard held for local mutation");
 
-    let local_result: anyhow::Result<()> = async {
+    let local_result: Result<(), AppError> = async {
         let mut delete_step_completed = false;
         if let Some(parser) = parser {
             parser
@@ -1198,12 +1125,13 @@ pub async fn delete_track_expecting_instance(
 
         if let Err(e) = delete_track_by_id_in_source(pool, track_id, &source.id).await {
             if delete_step_completed && !remote_deleted {
-                return Err(anyhow::Error::new(DeleteTrackError::PartialDeletion(format!(
+                return Err(AppError::internal(format!(
                     "Partial deletion for track '{track_id}' from source '{}': deletion step completed but catalog row cleanup failed: {e}",
                     source.name
-                ))));
+                ))
+                .with_code(CODE_PARTIAL_DELETION));
             }
-            return Err(e);
+            return Err(e.into());
         }
         Ok(())
     }

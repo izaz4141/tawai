@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, State},
     response::IntoResponse,
 };
-use tawai_core::db::{account, library_source};
+use tawai_core::db::library_source;
 use tawai_core::libsources::access_rule::normalize_access_rule;
 use tawai_core::libsources::rule::SourceRules;
 use tawai_core::signals::library::{AddLibrarySourceRequest, AddLibrarySourceResponse};
@@ -15,15 +15,13 @@ pub async fn handle_add_source(
     Extension(user_id): Extension<String>,
     Json(payload): Json<AddLibrarySourceRequest>,
 ) -> impl IntoResponse {
-    let db = state.context.db().await;
-    let mk = match state.master_key() {
-        Ok(key) => key,
-        Err(status) => return status.into_response(),
+    let current = match state.current_user(&user_id).await {
+        Ok(current) => current,
+        Err(e) => return nadeko_server::error::ApiError::from(e).into_response(),
     };
-    let user = match account::get_user_by_id(db.pool(), &user_id, &mk).await {
-        Ok(u) => u,
-        Err(_) => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
-    };
+    let db = &current.db;
+    let mk = &current.mk;
+    let user = &current.user;
 
     let access_rule = match normalize_access_rule(&payload.access_rule) {
         Ok(rule) => rule,
@@ -51,7 +49,7 @@ pub async fn handle_add_source(
         &payload.source_type,
         &access_rule,
         &rules,
-        &mk,
+        mk,
     )
     .await
     {
@@ -63,16 +61,8 @@ pub async fn handle_add_source(
         .into_response(),
         Err(e) => {
             tawai_core::utils::logger::error(&format!("add source failed: {}", e));
-            let status = if matches!(
-                e,
-                tawai_core::db::library_source::AddSourceError::Duplicate { .. }
-            ) {
-                axum::http::StatusCode::CONFLICT
-            } else {
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR
-            };
             (
-                status,
+                nadeko_server::error::status_code(e.kind()),
                 Json(AddLibrarySourceResponse {
                     id: payload.id,
                     source_id: String::new(),

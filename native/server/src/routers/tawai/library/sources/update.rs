@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, Path, State},
     response::IntoResponse,
 };
-use tawai_core::db::{account, library_source};
+use tawai_core::db::library_source;
 use tawai_core::libsources::access_rule::normalize_access_rule;
 use tawai_core::signals::library::UpdateLibrarySourceRequest;
 
@@ -29,17 +29,15 @@ pub async fn handle_update_source(
     Path(source_id): Path<String>,
     Json(payload): Json<UpdateLibrarySourceRequest>,
 ) -> impl IntoResponse {
-    let db = state.context.db().await;
-    let mk = match state.master_key() {
-        Ok(key) => key,
-        Err(status) => return status.into_response(),
+    let current = match state.current_user(&user_id).await {
+        Ok(current) => current,
+        Err(e) => return nadeko_server::error::ApiError::from(e).into_response(),
     };
-    let user = match account::get_user_by_id(db.pool(), &user_id, &mk).await {
-        Ok(u) => u,
-        Err(_) => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
-    };
+    let db = &current.db;
+    let mk = &current.mk;
+    let user = &current.user;
 
-    let source = match library_source::get_source_by_id(db.pool(), &source_id, &mk).await {
+    let source = match library_source::get_source_by_id(db.pool(), &source_id, mk).await {
         Ok(Some(s)) => s,
         Ok(None) => return axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
