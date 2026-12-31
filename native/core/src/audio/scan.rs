@@ -590,7 +590,7 @@ pub async fn run_scan(
             continue;
         }
 
-        let Some(parser) = parsers.get(&source.id) else {
+        let Some(mut parser) = parsers.remove(&source.id) else {
             continue;
         };
         let Some(resolver) = resolvers.get_mut(&source.id) else {
@@ -598,6 +598,25 @@ pub async fn run_scan(
         };
 
         for entry in new_entries {
+            let current_source =
+                match library_source::guard_source_identity(pool, source, master_key).await {
+                    Ok(guard) => guard.source().clone(),
+                    Err(e) => {
+                        stream_log(
+                            &log_tx,
+                            "WARN",
+                            format!(
+                                "Skipping scan for replaced or removed source '{}': {}",
+                                source.name, e
+                            ),
+                        );
+                        continue;
+                    }
+                };
+            parser = parser.with_source(current_source.clone());
+            if current_source.urls != source.urls {
+                resolver.clear_cache();
+            }
             let file_path = &entry.path;
             send_progress(
                 &progress,
@@ -606,12 +625,16 @@ pub async fn run_scan(
                     files_scanned: scanned_count,
                     total_files: to_scan_count,
                     stage: "scanning".to_string(),
-                    current_source: source.name.clone(),
+                    current_source: current_source.name.clone(),
                     ..Default::default()
                 },
             );
             let url = match resolver
-                .resolve(&source.urls, Some(&client), Some(file_path.as_str()))
+                .resolve(
+                    &current_source.urls,
+                    Some(&client),
+                    Some(file_path.as_str()),
+                )
                 .await
             {
                 Ok(u) => u,
@@ -619,7 +642,7 @@ pub async fn run_scan(
                     stream_log(
                         &log_tx,
                         "WARN",
-                        format!("No reachable URL for '{}': {}", source.name, e),
+                        format!("No reachable URL for '{}': {}", current_source.name, e),
                     );
                     continue;
                 }
@@ -673,7 +696,9 @@ pub async fn run_scan(
             }
 
             if (track.track_gain.is_none() || track.track_peak.is_none())
-                && source.rules.is_editable(&source.source_type)
+                && current_source
+                    .rules
+                    .is_editable(&current_source.source_type)
             {
                 match ffmpeg::measure_loudness(&track.file_path).await {
                     Ok(m) => {
