@@ -236,10 +236,16 @@ pub async fn apply_identification(
         };
 
     let (track, file_path) = if download_folder {
-        (
-            None,
-            download_file_path.expect("download-folder flow validates file_path"),
-        )
+        let raw_file_path = download_file_path.expect("download-folder flow validates file_path");
+        let resolved =
+            library_source::resolve_tag_write_target(pool, Path::new(&raw_file_path), master_key)
+                .await?;
+        if resolved.track_id.is_some() || resolved.source.is_some() {
+            return Err(anyhow!(
+                "Cannot apply identification to a file in a library source"
+            ));
+        }
+        (None, resolved.canonical_path.to_string_lossy().to_string())
     } else {
         let track = library::lookup_track(pool, &params.track_id)
             .await?
@@ -847,7 +853,296 @@ pub fn list_download_folder_tracks(dir: &Path) -> Result<Vec<TrackInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::database::DatabaseManager;
+    use crate::db::library_source;
+    use crate::libsources::rule::SourceRules;
     use crate::tools::rename::DEFAULT_PATTERN;
+    use nadeko_core::master_key::{MasterKey, MasterKeySlot};
+
+    async fn sqlite_test_pool() -> (tempfile::TempDir, DatabasePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("test.db");
+        let pool = DatabaseManager::init_db(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("init db");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-1', 'owner-1', 'x', 'x1', 'x1')",
+            )
+            .execute(p)
+            .await
+            .expect("insert users");
+        }
+        (dir, pool)
+    }
+
+    fn test_master_key() -> KeyBytes {
+        let slot = MasterKeySlot::new();
+        slot.install(MasterKey::from_hex(&"11".repeat(32)).expect("master key"))
+            .expect("install key");
+        slot.bytes().expect("key bytes")
+    }
+
+    fn wav_bytes() -> Vec<u8> {
+        let sample_rate = 8000u32;
+        let samples = 800u32;
+        let data_len = samples * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend(std::iter::repeat_n(0u8, data_len as usize));
+        out
+    }
+
+    fn download_params(file_path: &Path, target_source_id: &str) -> ApplyIdentificationParams {
+        ApplyIdentificationParams {
+            track_id: String::new(),
+            file_path: Some(file_path.to_string_lossy().to_string()),
+            target_source_id: Some(target_source_id.to_string()),
+            title: Some("New Title".to_string()),
+            artist: None,
+            artist_mbid: None,
+            album_artist: None,
+            album_artist_mbid: None,
+            artists: None,
+            album_artists: None,
+            artist_sort: None,
+            album_artist_sort: None,
+            album: None,
+            album_mbid: None,
+            album_disambiguation: None,
+            release_date: None,
+            original_date: None,
+            release_group_mbid: None,
+            release_country: None,
+            release_type: None,
+            record_label: None,
+            media: None,
+            track_num: None,
+            disc_num: None,
+            total_tracks: None,
+            total_discs: None,
+            mbid_recording: None,
+            mbid_track: None,
+            isrc: None,
+            comment: None,
+            copyright: None,
+            script: None,
+            lyrics: None,
+            genres: None,
+            cover_bytes: None,
+        }
+    }
+
+    async fn add_local_source(
+        pool: &DatabasePool,
+        root: &Path,
+        mk: &KeyBytes,
+    ) -> LibrarySourceInfo {
+        let id = library_source::add_source(
+            pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Music",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            mk,
+        )
+        .await
+        .expect("add source");
+        library_source::get_source_by_id(pool, &id, mk)
+            .await
+            .expect("lookup")
+            .expect("source")
+    }
+
+    async fn apply_download(
+        pool: &DatabasePool,
+        mk: &KeyBytes,
+        file_path: &Path,
+        target_source_id: &str,
+    ) -> Result<ApplyIdentificationOutcome> {
+        apply_identification(
+            pool,
+            "owner-1",
+            "user",
+            &download_params(file_path, target_source_id),
+            mk,
+            "fixed",
+            &reqwest::Client::new(),
+            Weak::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn download_apply_rejects_file_in_local_source_root() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let lib_dir = tempfile::tempdir().expect("library dir");
+        let source_root = lib_dir.path().join("music");
+        std::fs::create_dir_all(&source_root).expect("create source root");
+        let file = source_root.join("track.wav");
+        let original = wav_bytes();
+        std::fs::write(&file, &original).expect("write wav");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let source = add_local_source(&pool, &source_root, &mk).await;
+        let dest = add_local_source(&pool, &dest_dir.path().join("dest"), &mk).await;
+        std::fs::create_dir_all(&dest_dir.path().join("dest")).expect("create dest root");
+
+        let err = match apply_download(&pool, &mk, &file, &dest.id).await {
+            Ok(_) => panic!("file in library source must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("library source"));
+        assert_eq!(std::fs::read(&file).expect("read wav"), original);
+        assert!(!dest_dir.path().join("dest/fixed.wav").exists());
+        let _ = source;
+    }
+
+    #[tokio::test]
+    async fn download_apply_rejects_file_in_tawai_backup_root() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let backup_dir = tempfile::tempdir().expect("backup dir");
+        let backup_root = backup_dir.path().join("backup");
+        std::fs::create_dir_all(&backup_root).expect("create backup root");
+        let file = backup_root.join("track.wav");
+        std::fs::write(&file, wav_bytes()).expect("write wav");
+        library_source::add_source(
+            &pool,
+            "owner-1",
+            &[
+                "tawai://host:8080?source_id=shared&scheme=http".to_string(),
+                backup_root.to_string_lossy().to_string(),
+            ],
+            "Tawai",
+            "tawai",
+            "all",
+            &SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let err = match apply_download(&pool, &mk, &file, &dest.id).await {
+            Ok(_) => panic!("file in tawai backup must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("library source"));
+        assert!(file.exists());
+        assert!(!dest_root.join("fixed.wav").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_apply_rejects_symlink_into_source_root() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let lib_dir = tempfile::tempdir().expect("library dir");
+        let source_root = lib_dir.path().join("music");
+        std::fs::create_dir_all(&source_root).expect("create source root");
+        let real_file = source_root.join("track.wav");
+        std::fs::write(&real_file, wav_bytes()).expect("write wav");
+        add_local_source(&pool, &source_root, &mk).await;
+        let alias_dir = tempfile::tempdir().expect("alias dir");
+        let alias = alias_dir.path().join("alias.wav");
+        std::os::unix::fs::symlink(&real_file, &alias).expect("symlink");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let err = match apply_download(&pool, &mk, &alias, &dest.id).await {
+            Ok(_) => panic!("symlink into library source must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("library source"));
+        assert!(real_file.exists());
+        assert!(!dest_root.join("fixed.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn download_apply_rejects_tracked_file_outside_source_root() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let lib_dir = tempfile::tempdir().expect("library dir");
+        let source_root = lib_dir.path().join("music");
+        std::fs::create_dir_all(&source_root).expect("create source root");
+        let other_dir = tempfile::tempdir().expect("other dir");
+        let file = other_dir.path().join("track.wav");
+        std::fs::write(&file, wav_bytes()).expect("write wav");
+        let source = add_local_source(&pool, &source_root, &mk).await;
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(std::fs::canonicalize(&file).unwrap().to_string_lossy().to_string())
+            .bind(&source.id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let err = match apply_download(&pool, &mk, &file, &dest.id).await {
+            Ok(_) => panic!("tracked file must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("library source"));
+        assert!(file.exists());
+        assert!(!dest_root.join("fixed.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn download_apply_accepts_standalone_file_via_canonical_path() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let downloads = tempfile::tempdir().expect("downloads dir");
+        let file = downloads.path().join("track.wav");
+        std::fs::write(&file, wav_bytes()).expect("write wav");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let outcome = apply_download(&pool, &mk, &file, &dest.id)
+            .await
+            .expect("standalone apply should succeed");
+        assert!(outcome.download_folder);
+        assert_eq!(
+            outcome.new_file_path.as_deref(),
+            Some(dest_root.join("fixed.wav").to_string_lossy().as_ref())
+        );
+        assert!(!file.exists());
+        assert!(dest_root.join("fixed.wav").exists());
+    }
 
     #[test]
     fn preview_pattern_prefers_non_empty_override() {
