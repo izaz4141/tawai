@@ -188,7 +188,7 @@ pub async fn delete(
     }
 }
 
-fn resolve_download_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_download_path(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         anyhow::bail!("destination path must be absolute: {}", path.display());
     }
@@ -235,7 +235,7 @@ fn resolve_download_path(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn match_download_source<'a>(
+pub(crate) fn match_download_source<'a>(
     sources: &'a [LibrarySourceInfo],
     dest: &Path,
     user_id: &str,

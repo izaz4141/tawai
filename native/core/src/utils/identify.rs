@@ -10,6 +10,7 @@ use crate::audio;
 use crate::db::database::DatabasePool;
 use crate::db::{library, library_source};
 use crate::libsources;
+use crate::libsources::recommendation::{match_download_source, resolve_download_path};
 use crate::signals::library::{LibrarySourceInfo, TrackInfo};
 use crate::tools::rename::{destination_for, format_naming_pattern, move_file_into_source};
 use nadeko_core::master_key::KeyBytes;
@@ -187,6 +188,7 @@ pub async fn apply_identification(
         library_source::SourceAccessMode::Write,
     )
     .await?;
+    let role = authorized.role().to_string();
     let mutation_guard = authorized.into_guard();
     let source = mutation_guard.source();
     if !source.rules.is_editable(&source.source_type) {
@@ -437,6 +439,36 @@ pub async fn apply_identification(
         if !v.is_empty() {
             tag.cover = Some(v.clone());
         }
+    }
+
+    let destination = destination_for(
+        &move_plan.source_root,
+        Some(&move_plan.pattern),
+        &move_plan.local_path,
+        &tag,
+    );
+    let resolved_destination = resolve_download_path(&destination).map_err(|e| {
+        anyhow!(
+            "Invalid identification destination '{}': {e}",
+            destination.display()
+        )
+    })?;
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let Some((matched_source, _)) =
+        match_download_source(&sources, &resolved_destination, user_id, &role)
+    else {
+        return Err(anyhow!(
+            "Identification destination is not in an accessible editable library source: {}",
+            resolved_destination.display()
+        ));
+    };
+    if matched_source.id != source.id {
+        return Err(anyhow!(
+            "Identification destination source changed from '{}' to '{}': {}",
+            source.name,
+            matched_source.name,
+            resolved_destination.display()
+        ));
     }
 
     let file_path = PathBuf::from(&file_path);
@@ -949,6 +981,15 @@ mod tests {
         root: &Path,
         mk: &KeyBytes,
     ) -> LibrarySourceInfo {
+        add_local_source_with_rules(pool, root, &SourceRules::defaults_for("local"), mk).await
+    }
+
+    async fn add_local_source_with_rules(
+        pool: &DatabasePool,
+        root: &Path,
+        rules: &SourceRules,
+        mk: &KeyBytes,
+    ) -> LibrarySourceInfo {
         let id = library_source::add_source(
             pool,
             "owner-1",
@@ -956,7 +997,7 @@ mod tests {
             "Music",
             "local",
             "all",
-            &SourceRules::defaults_for("local"),
+            rules,
             mk,
         )
         .await
@@ -1142,6 +1183,99 @@ mod tests {
         );
         assert!(!file.exists());
         assert!(dest_root.join("fixed.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn download_apply_rejects_destination_in_non_editable_nested_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let downloads = tempfile::tempdir().expect("downloads dir");
+        let file = downloads.path().join("track.wav");
+        let original = wav_bytes();
+        std::fs::write(&file, &original).expect("write wav");
+        let lib_dir = tempfile::tempdir().expect("library dir");
+        let outer_root = lib_dir.path().join("outer");
+        let nested_root = outer_root.join("nested");
+        std::fs::create_dir_all(&nested_root).expect("create nested source root");
+        let outer = add_local_source(&pool, &outer_root, &mk).await;
+        let mut read_only = SourceRules::defaults_for("local");
+        read_only.read_only = true;
+        add_local_source_with_rules(&pool, &nested_root, &read_only, &mk).await;
+
+        let err = match apply_identification(
+            &pool,
+            "owner-1",
+            "user",
+            &download_params(&file, &outer.id),
+            &mk,
+            "nested/fixed",
+            &reqwest::Client::new(),
+            Weak::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("destination in read-only nested source must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("accessible editable library source"));
+        assert_eq!(std::fs::read(&file).expect("read wav"), original);
+        assert!(!nested_root.join("fixed.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn library_apply_rejects_destination_in_nested_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let lib_dir = tempfile::tempdir().expect("library dir");
+        let outer_root = lib_dir.path().join("outer");
+        let nested_root = outer_root.join("nested");
+        std::fs::create_dir_all(&nested_root).expect("create nested source root");
+        let file = outer_root.join("track.wav");
+        let original = wav_bytes();
+        std::fs::write(&file, &original).expect("write wav");
+        let outer = add_local_source(&pool, &outer_root, &mk).await;
+        add_local_source(&pool, &nested_root, &mk).await;
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(std::fs::canonicalize(&file).unwrap().to_string_lossy().to_string())
+            .bind(&outer.id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+        let mut params = download_params(&file, &outer.id);
+        params.track_id = "track-1".to_string();
+        params.file_path = None;
+        params.target_source_id = None;
+
+        let err = match apply_identification(
+            &pool,
+            "owner-1",
+            "user",
+            &params,
+            &mk,
+            "nested/fixed",
+            &reqwest::Client::new(),
+            Weak::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("destination in another nested source must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("destination source changed"));
+        assert_eq!(std::fs::read(&file).expect("read wav"), original);
+        assert!(!nested_root.join("fixed.wav").exists());
     }
 
     #[test]
