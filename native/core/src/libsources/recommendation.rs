@@ -306,6 +306,7 @@ async fn commit_staged_download(
     pool: &DatabasePool,
     source: &LibrarySourceInfo,
     user_id: &str,
+    role: &str,
     master_key: &KeyBytes,
     staged_path: &Path,
     final_path: &Path,
@@ -343,6 +344,22 @@ async fn commit_staged_download(
         anyhow::bail!(
             "download destination escapes library source '{}': {}",
             current.name,
+            resolved_final.display()
+        );
+    }
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let Some((matched, _)) = match_download_source(&sources, &resolved_final, user_id, role)
+    else {
+        anyhow::bail!(
+            "download destination is not in an accessible editable library source: {}",
+            resolved_final.display()
+        );
+    };
+    if matched.id != current.id {
+        anyhow::bail!(
+            "download destination source changed from '{}' to '{}': {}",
+            current.name,
+            matched.name,
             resolved_final.display()
         );
     }
@@ -480,6 +497,7 @@ pub async fn download(
         pool,
         local_source,
         &account.id,
+        &account.role,
         master_key,
         &staged_path,
         &final_path,
@@ -1030,7 +1048,7 @@ mod tests {
         let final_path = root.join("new").join("track.mp3");
 
         let (guard, committed) =
-            commit_staged_download(&pool, &source, "owner-1", &mk, &staged, &final_path)
+            commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
                 .await
                 .expect("commit");
         assert_eq!(
@@ -1072,12 +1090,13 @@ mod tests {
         let staged = staging_dir.path().join("track.mp3");
         std::fs::write(&staged, b"audio").expect("write staged");
         let final_path = root.join("new").join("track.mp3");
-        let err = match commit_staged_download(&pool, &source, "owner-1", &mk, &staged, &final_path)
-            .await
-        {
-            Ok(_) => panic!("read-only source must reject commit"),
-            Err(err) => err,
-        };
+        let err =
+            match commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+            {
+                Ok(_) => panic!("read-only source must reject commit"),
+                Err(err) => err,
+            };
         assert!(format!("{err:#}").contains("read-only"));
         assert!(!final_path.exists());
         assert!(staged.exists());
@@ -1108,13 +1127,92 @@ mod tests {
         let staged = staging_dir.path().join("track.mp3");
         std::fs::write(&staged, b"audio").expect("write staged");
         let final_path = root.join("new").join("track.mp3");
-        let err = match commit_staged_download(&pool, &source, "owner-2", &mk, &staged, &final_path)
-            .await
-        {
-            Ok(_) => panic!("revoked access must reject commit"),
-            Err(err) => err,
-        };
+        let err =
+            match commit_staged_download(&pool, &source, "owner-2", "user", &mk, &staged, &final_path)
+                .await
+            {
+                Ok(_) => panic!("revoked access must reject commit"),
+                Err(err) => err,
+            };
         assert!(format!("{err:#}").contains("does not have access"));
         assert!(!final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_nested_source_added_before_commit() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("nested");
+        std::fs::create_dir_all(&nested_root).expect("nested root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Nested",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("track.mp3");
+        let err =
+            match commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+            {
+                Ok(_) => panic!("nested source must reject commit"),
+                Err(err) => err,
+            };
+        assert!(format!("{err:#}").contains("source changed"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_inaccessible_nested_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("private");
+        std::fs::create_dir_all(&nested_root).expect("nested root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Private",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("track.mp3");
+        let err =
+            match commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+            {
+                Ok(_) => panic!("inaccessible nested source must reject commit"),
+                Err(err) => err,
+            };
+        assert!(format!("{err:#}").contains("accessible editable library source"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
     }
 }
