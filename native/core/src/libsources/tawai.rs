@@ -365,11 +365,15 @@ pub async fn import_into_source(
         let root = local_root(&current_source.urls)
             .context("import source has no local directory root")?;
         let final_path = crate::tools::rename::move_file_into_source(
+            pool,
+            &current_source,
+            master_key,
             &temp_path,
             root,
             pattern.as_deref(),
             &tag,
-        )?;
+        )
+        .await?;
         if let Err(e) = crate::audio::tags::write_audio_tags(
             &final_path,
             &tag,

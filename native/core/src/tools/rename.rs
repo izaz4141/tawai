@@ -10,6 +10,7 @@ use crate::audio::tags::{AudioTag, derive_sort_name, parse_artists};
 use crate::db::database::DatabasePool;
 use crate::libsources::SourceUrlResolver;
 use crate::libsources::rule::SourceRules;
+use crate::signals::library::LibrarySourceInfo;
 use crate::signals::tools::{NamingViolation, RenamePreview};
 use nadeko_core::config::{AppConfig, defaults, get_path};
 use nadeko_core::master_key::KeyBytes;
@@ -343,7 +344,10 @@ pub(crate) fn destination_for(
 /// When `pattern` is `None` the file keeps its current stem name. When a
 /// pattern is given, `format_naming_pattern` is applied and the result is
 /// used as the file stem.
-pub fn move_file_into_source(
+pub async fn move_file_into_source(
+    pool: &DatabasePool,
+    source: &LibrarySourceInfo,
+    master_key: &KeyBytes,
     old_path: &Path,
     source_root: &str,
     pattern: Option<&str>,
@@ -356,6 +360,10 @@ pub fn move_file_into_source(
         anyhow::bail!("source root is not a directory: {}", source_root);
     }
     let new_path = destination_for(source_root, pattern, old_path, tag);
+    crate::db::library_source::ensure_move_destination_in_source(
+        pool, source, &new_path, master_key,
+    )
+    .await?;
     if new_path == old_path {
         return Ok(new_path);
     }
@@ -467,7 +475,8 @@ async fn apply_rename_row(
         .resolve(&fresh.urls, None, Some(current.file_path.as_str()))
         .await?;
     let tag = build_audio_tag(&current);
-    let new_path = move_file_into_source(path, &root, Some(pattern), &tag)?;
+    let new_path =
+        move_file_into_source(pool, fresh, master_key, path, &root, Some(pattern), &tag).await?;
     if let Err(e) = crate::db::library::set_track_file_path(
         pool,
         &current.track_id,

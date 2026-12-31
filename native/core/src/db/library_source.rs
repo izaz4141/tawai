@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Result;
@@ -312,6 +312,75 @@ fn source_local_roots(source: &LibrarySourceInfo) -> Vec<PathBuf> {
             .filter_map(|url| local_path_from_url(url))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn normalize_path_for_containment(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                    resolved = canonical;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Reject a move whose destination falls under a different configured source
+/// or outside every configured source root.
+pub async fn ensure_move_destination_in_source(
+    pool: &DatabasePool,
+    source: &LibrarySourceInfo,
+    destination: &Path,
+    master_key: &KeyBytes,
+) -> Result<()> {
+    let destination = normalize_path_for_containment(destination);
+    let sources = list_all_sources(pool, master_key).await?;
+    let mut best: Option<(String, usize)> = None;
+    for candidate in &sources {
+        for root in source_local_roots(candidate) {
+            let root = normalize_path_for_containment(&root);
+            if !destination.starts_with(&root) {
+                continue;
+            }
+            let specificity = root.components().count();
+            if best
+                .as_ref()
+                .map(|(_, current)| specificity > *current)
+                .unwrap_or(true)
+            {
+                best = Some((candidate.id.clone(), specificity));
+            }
+        }
+    }
+    match best {
+        Some((source_id, _)) if source_id == source.id => Ok(()),
+        Some((source_id, _)) => anyhow::bail!(
+            "move destination '{}' resolves to library source '{source_id}', not '{}'",
+            destination.display(),
+            source.id
+        ),
+        None => anyhow::bail!(
+            "move destination '{}' is outside every configured library source root",
+            destination.display()
+        ),
     }
 }
 
@@ -1232,6 +1301,88 @@ mod tests {
             "user",
             &source.access_rule
         ));
+    }
+
+    #[tokio::test]
+    async fn ensure_move_destination_uses_most_specific_source_root() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let outer = root_dir.path().join("music");
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).expect("music dirs");
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+        let outside = outside_dir.path().join("track.flac");
+
+        let outer_id = add_source(
+            &pool,
+            "owner-1",
+            &[outer.to_string_lossy().to_string()],
+            "Outer",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add outer source");
+        let inner_id = add_source(
+            &pool,
+            "owner-1",
+            &[inner.to_string_lossy().to_string()],
+            "Inner",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add inner source");
+        let outer_source = get_source_by_id(&pool, &outer_id, &mk)
+            .await
+            .expect("lookup outer")
+            .expect("outer source");
+        let inner_source = get_source_by_id(&pool, &inner_id, &mk)
+            .await
+            .expect("lookup inner")
+            .expect("inner source");
+
+        ensure_move_destination_in_source(
+            &pool,
+            &outer_source,
+            &outer.join("artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect("destination inside guarded outer root");
+        ensure_move_destination_in_source(
+            &pool,
+            &inner_source,
+            &inner.join("artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect("destination inside guarded inner root");
+
+        ensure_move_destination_in_source(
+            &pool,
+            &outer_source,
+            &inner.join("artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect_err("nested source owns destination");
+        ensure_move_destination_in_source(
+            &pool,
+            &inner_source,
+            &inner.join("../artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect_err("parent source owns escaped destination");
+        ensure_move_destination_in_source(&pool, &outer_source, &outside, &mk)
+            .await
+            .expect_err("destination outside every source root");
     }
 
     #[test]

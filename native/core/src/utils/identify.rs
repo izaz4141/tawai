@@ -490,11 +490,15 @@ pub async fn apply_identification(
 
     let new_file_path = Some(
         move_file_into_source(
+            pool,
+            source,
+            master_key,
             &move_plan.local_path,
             &move_plan.source_root,
             Some(&move_plan.pattern),
             &tag,
-        )?
+        )
+        .await?
         .to_string_lossy()
         .to_string(),
     );
@@ -1217,7 +1221,10 @@ mod tests {
             Ok(_) => panic!("destination in read-only nested source must be rejected"),
             Err(err) => err,
         };
-        assert!(err.to_string().contains("accessible editable library source"));
+        assert!(
+            err.to_string()
+                .contains("accessible editable library source")
+        );
         assert_eq!(std::fs::read(&file).expect("read wav"), original);
         assert!(!nested_root.join("fixed.wav").exists());
     }
