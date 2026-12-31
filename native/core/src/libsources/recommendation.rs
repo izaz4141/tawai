@@ -315,6 +315,36 @@ async fn move_staged_file(staged: &Path, dest: &Path) -> Result<()> {
     }
 }
 
+async fn validate_download_destination(
+    pool: &DatabasePool,
+    current: &LibrarySourceInfo,
+    resolved_final: &Path,
+    user_id: &str,
+    role: &str,
+    master_key: &KeyBytes,
+) -> Result<()> {
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let matches = match_download_source(&sources, resolved_final, user_id, role);
+    let Some((matched, _)) = matches.first() else {
+        anyhow::bail!(
+            "download destination is not in an accessible editable library source: {}",
+            resolved_final.display()
+        );
+    };
+    if !matches
+        .iter()
+        .any(|(candidate, _)| candidate.id == current.id)
+    {
+        anyhow::bail!(
+            "download destination source changed from '{}' to '{}': {}",
+            current.name,
+            matched.name,
+            resolved_final.display()
+        );
+    }
+    Ok(())
+}
+
 async fn commit_staged_download(
     pool: &DatabasePool,
     source: &LibrarySourceInfo,
@@ -349,6 +379,8 @@ async fn commit_staged_download(
             resolved_final.display()
         );
     }
+    validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
+        .await?;
     if let Some(parent) = resolved_final.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -360,25 +392,8 @@ async fn commit_staged_download(
             resolved_final.display()
         );
     }
-    let sources = library_source::list_all_sources(pool, master_key).await?;
-    let matches = match_download_source(&sources, &resolved_final, user_id, role);
-    let Some((matched, _)) = matches.first() else {
-        anyhow::bail!(
-            "download destination is not in an accessible editable library source: {}",
-            resolved_final.display()
-        );
-    };
-    if !matches
-        .iter()
-        .any(|(candidate, _)| candidate.id == current.id)
-    {
-        anyhow::bail!(
-            "download destination source changed from '{}' to '{}': {}",
-            current.name,
-            matched.name,
-            resolved_final.display()
-        );
-    }
+    validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
+        .await?;
 
     move_staged_file(staged_path, &resolved_final).await?;
     Ok((guard, resolved_final))
@@ -1279,6 +1294,52 @@ mod tests {
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("accessible editable library source"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_inaccessible_nested_source_without_creating_dirs() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("private");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Private",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("deep").join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("inaccessible nested source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("accessible editable library source"));
+        assert!(!nested_root.exists());
         assert!(!final_path.exists());
         assert!(staged.exists());
     }
