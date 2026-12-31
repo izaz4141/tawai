@@ -454,15 +454,17 @@ pub async fn apply_identification(
         )
     })?;
     let sources = library_source::list_all_sources(pool, master_key).await?;
-    let Some((matched_source, _)) =
-        match_download_source(&sources, &resolved_destination, user_id, &role)
-    else {
+    let matches = match_download_source(&sources, &resolved_destination, user_id, &role);
+    let Some((matched_source, _)) = matches.first() else {
         return Err(anyhow!(
             "Identification destination is not in an accessible editable library source: {}",
             resolved_destination.display()
         ));
     };
-    if matched_source.id != source.id {
+    if !matches
+        .iter()
+        .any(|(candidate, _)| candidate.id == source.id)
+    {
         return Err(anyhow!(
             "Identification destination source changed from '{}' to '{}': {}",
             source.name,
@@ -1283,6 +1285,47 @@ mod tests {
         assert!(err.to_string().contains("destination source changed"));
         assert_eq!(std::fs::read(&file).expect("read wav"), original);
         assert!(!nested_root.join("fixed.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn download_apply_accepts_equal_specificity_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let downloads = tempfile::tempdir().expect("downloads dir");
+        let file = downloads.path().join("track.wav");
+        std::fs::write(&file, wav_bytes()).expect("write wav");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-2', 'owner-2', 'x', 'x2', 'x2')",
+            )
+            .execute(p)
+            .await
+            .expect("insert second user");
+        }
+        library_source::add_source(
+            &pool,
+            "owner-2",
+            &[dest_root.to_string_lossy().to_string()],
+            "Duplicate",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add duplicate source");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let outcome = apply_download(&pool, &mk, &file, &dest.id)
+            .await
+            .expect("equal-specificity guarded source should succeed");
+        assert_eq!(
+            outcome.new_file_path.as_deref(),
+            Some(dest_root.join("fixed.wav").to_string_lossy().as_ref())
+        );
     }
 
     #[test]

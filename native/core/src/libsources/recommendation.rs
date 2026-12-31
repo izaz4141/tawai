@@ -240,8 +240,9 @@ pub(crate) fn match_download_source<'a>(
     dest: &Path,
     user_id: &str,
     role: &str,
-) -> Option<(&'a LibrarySourceInfo, PathBuf)> {
-    let mut best: Option<(&LibrarySourceInfo, PathBuf)> = None;
+) -> Vec<(&'a LibrarySourceInfo, PathBuf)> {
+    let mut best_specificity: Option<usize> = None;
+    let mut top_matches: Vec<(&LibrarySourceInfo, PathBuf)> = Vec::new();
     for source in sources {
         for url in &source.urls {
             if source.source_type == "tawai" && url.starts_with("tawai://") {
@@ -253,23 +254,35 @@ pub(crate) fn match_download_source<'a>(
             if dest != root && !dest.starts_with(&root) {
                 continue;
             }
-            let more_specific = match &best {
-                None => true,
-                Some((_, best_root)) => root.components().count() > best_root.components().count(),
-            };
-            if more_specific {
-                best = Some((source, root));
+            let specificity = root.components().count();
+            match best_specificity {
+                Some(current) if specificity < current => continue,
+                Some(current) if specificity == current => {
+                    if !top_matches
+                        .iter()
+                        .any(|(matched, _)| matched.id == source.id)
+                    {
+                        top_matches.push((source, root));
+                    }
+                }
+                _ => {
+                    best_specificity = Some(specificity);
+                    top_matches.clear();
+                    top_matches.push((source, root));
+                }
             }
         }
     }
 
-    let (source, root) = best?;
-    if !library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule)
-        || !source.rules.is_editable(&source.source_type)
-    {
-        return None;
-    }
-    Some((source, root))
+    let mut seen: HashSet<&str> = HashSet::new();
+    top_matches
+        .into_iter()
+        .filter(|(source, _)| {
+            library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+                && source.rules.is_editable(&source.source_type)
+        })
+        .filter(|(source, _)| seen.insert(source.id.as_str()))
+        .collect()
 }
 
 fn path_in_source(source: &LibrarySourceInfo, path: &Path) -> bool {
@@ -348,13 +361,17 @@ async fn commit_staged_download(
         );
     }
     let sources = library_source::list_all_sources(pool, master_key).await?;
-    let Some((matched, _)) = match_download_source(&sources, &resolved_final, user_id, role) else {
+    let matches = match_download_source(&sources, &resolved_final, user_id, role);
+    let Some((matched, _)) = matches.first() else {
         anyhow::bail!(
             "download destination is not in an accessible editable library source: {}",
             resolved_final.display()
         );
     };
-    if matched.id != current.id {
+    if !matches
+        .iter()
+        .any(|(candidate, _)| candidate.id == current.id)
+    {
         anyhow::bail!(
             "download destination source changed from '{}' to '{}': {}",
             current.name,
@@ -406,6 +423,8 @@ pub async fn download(
     let sources = library_source::list_all_sources(pool, master_key).await?;
     let Some((local_source, resolved_root)) =
         match_download_source(&sources, &dest, &account.id, &account.role)
+            .into_iter()
+            .next()
     else {
         anyhow::bail!("destination must be an editable library source: {dest_path}");
     };
@@ -972,13 +991,34 @@ mod tests {
         std::fs::create_dir_all(&root).expect("root");
         let sources = vec![source("library", &root, "owner-1", "all", false)];
         let dest = resolve_download_path(&root.join("new")).expect("resolve dest");
-        let (matched, resolved_root) =
-            match_download_source(&sources, &dest, "user-2", "user").expect("match");
+        let matches = match_download_source(&sources, &dest, "user-2", "user");
+        assert_eq!(matches.len(), 1);
+        let (matched, resolved_root) = &matches[0];
         assert_eq!(matched.name, "library");
         assert_eq!(
             resolved_root,
-            std::fs::canonicalize(&root).expect("canonical")
+            &std::fs::canonicalize(&root).expect("canonical")
         );
+    }
+
+    #[test]
+    fn equal_specificity_sources_are_all_returned() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let sources = vec![
+            source("first", &root, "owner-1", "all", false),
+            source("second", &root, "owner-2", "all", false),
+        ];
+        let dest = resolve_download_path(&root.join("new")).expect("resolve dest");
+        let matches = match_download_source(&sources, &dest, "user-2", "user");
+        assert_eq!(matches.len(), 2);
+        let ids: Vec<&str> = matches
+            .iter()
+            .map(|(source, _)| source.id.as_str())
+            .collect();
+        assert!(ids.contains(&"first"));
+        assert!(ids.contains(&"second"));
     }
 
     #[test]
@@ -992,7 +1032,7 @@ mod tests {
             source("child", &child, "owner-1", "owner", false),
         ];
         let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
-        assert!(match_download_source(&sources, &dest, "user-2", "user").is_none());
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_empty());
     }
 
     #[test]
@@ -1006,7 +1046,7 @@ mod tests {
             source("child", &child, "owner-1", "all", true),
         ];
         let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
-        assert!(match_download_source(&sources, &dest, "user-2", "user").is_none());
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_empty());
     }
 
     async fn commit_test_source(
@@ -1241,5 +1281,45 @@ mod tests {
         assert!(format!("{err:#}").contains("accessible editable library source"));
         assert!(!final_path.exists());
         assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_accepts_equal_specificity_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "Duplicate",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add duplicate source");
+        let source = commit_test_source(&pool, &mk, &root).await;
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = root.join("new").join("track.mp3");
+
+        let (guard, committed) =
+            commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+                .expect("commit");
+        assert_eq!(
+            committed,
+            std::fs::canonicalize(&root)
+                .expect("canonical root")
+                .join("new/track.mp3")
+        );
+        assert_eq!(std::fs::read(&committed).expect("read final"), b"audio");
+        assert_eq!(guard.source().id, source.id);
     }
 }

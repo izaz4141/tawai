@@ -353,7 +353,8 @@ pub async fn ensure_move_destination_in_source(
 ) -> Result<()> {
     let destination = normalize_path_for_containment(destination);
     let sources = list_all_sources(pool, master_key).await?;
-    let mut best: Option<(String, usize)> = None;
+    let mut best_specificity: Option<usize> = None;
+    let mut top_source_ids: Vec<String> = Vec::new();
     for candidate in &sources {
         for root in source_local_roots(candidate) {
             let root = normalize_path_for_containment(&root);
@@ -361,25 +362,38 @@ pub async fn ensure_move_destination_in_source(
                 continue;
             }
             let specificity = root.components().count();
-            if best
-                .as_ref()
-                .map(|(_, current)| specificity > *current)
-                .unwrap_or(true)
-            {
-                best = Some((candidate.id.clone(), specificity));
+            match best_specificity {
+                Some(current) if specificity < current => continue,
+                Some(current) if specificity == current => {
+                    if !top_source_ids.contains(&candidate.id) {
+                        top_source_ids.push(candidate.id.clone());
+                    }
+                }
+                _ => {
+                    best_specificity = Some(specificity);
+                    top_source_ids.clear();
+                    top_source_ids.push(candidate.id.clone());
+                }
             }
         }
     }
-    match best {
-        Some((source_id, _)) if source_id == source.id => Ok(()),
-        Some((source_id, _)) => anyhow::bail!(
-            "move destination '{}' resolves to library source '{source_id}', not '{}'",
-            destination.display(),
-            source.id
-        ),
+    match best_specificity {
         None => anyhow::bail!(
             "move destination '{}' is outside every configured library source root",
             destination.display()
+        ),
+        Some(_) if top_source_ids.iter().any(|id| id == &source.id) => Ok(()),
+        Some(_) if top_source_ids.len() == 1 => anyhow::bail!(
+            "move destination '{}' resolves to library source '{}', not '{}'",
+            destination.display(),
+            top_source_ids[0],
+            source.id
+        ),
+        Some(_) => anyhow::bail!(
+            "move destination '{}' resolves to library sources [{}], not '{}'",
+            destination.display(),
+            top_source_ids.join(", "),
+            source.id
         ),
     }
 }
@@ -1383,6 +1397,65 @@ mod tests {
         ensure_move_destination_in_source(&pool, &outer_source, &outside, &mk)
             .await
             .expect_err("destination outside every source root");
+    }
+
+    #[tokio::test]
+    async fn ensure_move_destination_accepts_equal_specificity_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+
+        let first_id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "First",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add first source");
+        let second_id = add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "Second",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add second source");
+        let first_source = get_source_by_id(&pool, &first_id, &mk)
+            .await
+            .expect("lookup first")
+            .expect("first source");
+        let second_source = get_source_by_id(&pool, &second_id, &mk)
+            .await
+            .expect("lookup second")
+            .expect("second source");
+
+        ensure_move_destination_in_source(
+            &pool,
+            &first_source,
+            &root.join("artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect("first equal-specificity source accepted");
+        ensure_move_destination_in_source(
+            &pool,
+            &second_source,
+            &root.join("artist/track.flac"),
+            &mk,
+        )
+        .await
+        .expect("second equal-specificity source accepted");
     }
 
     #[test]
