@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -12,6 +13,8 @@ use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, TrackInfo};
 use crate::tools::rename::{destination_for, format_naming_pattern, move_file_into_source};
 use nadeko_core::master_key::KeyBytes;
+
+const REMOTE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parameters for applying a MusicBrainz identification result to a track or
 /// a standalone (download-folder) audio file.
@@ -200,19 +203,29 @@ pub async fn apply_identification(
     // it.
     let remote_backing: Option<(crate::libsources::tawai::RemoteConn, TrackInfo)> =
         if source.source_type == "tawai" && !download_folder {
-            match crate::libsources::tawai::resolve_remote_track(
-                None,
-                client,
-                &source.urls,
-                Some(&params.track_id),
-                None,
+            match tokio::time::timeout(
+                REMOTE_RESOLUTION_TIMEOUT,
+                crate::libsources::tawai::resolve_remote_track(
+                    None,
+                    client,
+                    &source.urls,
+                    Some(&params.track_id),
+                    None,
+                ),
             )
             .await
             {
-                Ok(pair) => Some(pair),
-                Err(e) => {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(e)) => {
                     crate::utils::logger::debug(&format!(
                         "tawai apply mirror skipped for '{}': {e}",
+                        source.name
+                    ));
+                    None
+                }
+                Err(_) => {
+                    crate::utils::logger::debug(&format!(
+                        "tawai apply mirror skipped for '{}': remote resolution timed out",
                         source.name
                     ));
                     None
