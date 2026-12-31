@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use tawai_core::dclient::DownloadClient;
 use tawai_core::signals::download::{DownloadCreateRequest, DownloadCreateResponse};
 
@@ -19,6 +19,7 @@ use crate::utils::server::SharedState;
 )]
 pub async fn handle_create(
     State(state): State<SharedState>,
+    Extension(user_id): Extension<String>,
     Json(req): Json<DownloadCreateRequest>,
 ) -> impl IntoResponse {
     let cfg = state.context.cfg().await;
@@ -39,7 +40,7 @@ pub async fn handle_create(
             &req.dest,
             &client,
             &cfg,
-            &req.user_id,
+            &user_id,
             req.extra.as_deref(),
             &mk,
             Arc::downgrade(&state.context),

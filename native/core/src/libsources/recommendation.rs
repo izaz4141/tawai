@@ -209,6 +209,11 @@ pub async fn download(
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> Result<String> {
+    if user_id.trim().is_empty() {
+        anyhow::bail!("authenticated user id is required");
+    }
+    let account = crate::db::account::get_user_by_id(pool, user_id, master_key).await?;
+
     let track = match library::lookup_track_by_file_path(pool, file_path).await? {
         Some(track) => track,
         None => parse_extra_track(file_path, extra)
@@ -220,7 +225,8 @@ pub async fn download(
     let dest = Path::new(dest_path);
     let editable_sources = library_source::list_all_sources(pool, master_key).await?;
     let local_source = editable_sources.iter().find(|s| {
-        s.rules.is_editable(&s.source_type)
+        library_source::can_access_source(&s.owner_id, &account.id, &account.role, &s.access_rule)
+            && s.rules.is_editable(&s.source_type)
             && s.urls.iter().any(|u| {
                 if s.source_type == "tawai" && u.starts_with("tawai://") {
                     return false;
