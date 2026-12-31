@@ -34,22 +34,21 @@ async fn sync_one_source(
     client: &reqwest::Client,
     token: &str,
     user_name: &str,
-    source_type: &str,
-    source_id: &str,
+    source: &LibrarySourceInfo,
     discovery_collection_id: &str,
     source_collection_id: &str,
     context: &Weak<AppContext>,
 ) -> Result<(u32, u32), String> {
-    let parser = get_parser(source_type, client.clone(), context.clone())
+    let parser = get_parser(source.clone(), client.clone(), context.clone())
         .ok_or_else(|| "no parser for source".to_string())?;
 
     let (added, removed) = parser
-        .sync(pool, source_id, client, token, user_name)
+        .sync(pool, client, token, user_name)
         .await
         .map_err(|e| e.to_string())?;
 
     // Re-add synced tracks to the discovery + source collections.
-    let tracks = library::list_tracks_by_source(pool, source_id)
+    let tracks = library::list_tracks_by_source(pool, &source.id)
         .await
         .map_err(|e| e.to_string())?;
     for track in &tracks {
@@ -190,14 +189,12 @@ pub async fn sync_recs(params: SyncRecsParams<'_>) -> SyncRecsResult {
                     }
                 }
             }
-            let source_id = source.id.clone();
             match sync_one_source(
                 params.pool,
                 params.client,
                 &token,
                 &user_name,
-                &source_type,
-                &source_id,
+                source,
                 &discovery_collection_id,
                 &source_collection_id,
                 &params.context,
@@ -234,13 +231,33 @@ pub async fn sync_recs(params: SyncRecsParams<'_>) -> SyncRecsResult {
                 }
             };
 
+            let source =
+                match library_source::get_source_by_id(params.pool, &source_id, params.master_key)
+                    .await
+                {
+                    Ok(Some(source)) => source,
+                    Ok(None) => {
+                        crate::utils::logger::error(&format!(
+                            "failed to load created source {}",
+                            source_type
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        crate::utils::logger::error(&format!(
+                            "failed to load created source {}: {}",
+                            source_type, e
+                        ));
+                        continue;
+                    }
+                };
+
             match sync_one_source(
                 params.pool,
                 params.client,
                 &token,
                 &user_name,
-                &source_type,
-                &source_id,
+                &source,
                 &discovery_collection_id,
                 &source_collection_id,
                 &params.context,

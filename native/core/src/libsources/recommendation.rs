@@ -145,23 +145,6 @@ impl RecommendationSource {
 
 // ── SourceParser integration ──────────────────────────────────────────────
 
-/// Enumerate existing recommendation track paths from the database.
-pub async fn enumerate_paths(
-    pool: &DatabasePool,
-    source: &RecommendationSource,
-    master_key: &KeyBytes,
-) -> Result<Vec<String>> {
-    let all_sources = library_source::list_all_sources(pool, master_key).await?;
-    let source_id = all_sources
-        .iter()
-        .find(|s| s.source_type == source.source_type)
-        .map(|s| s.id.as_str())
-        .ok_or_else(|| anyhow::anyhow!("source not found for {}", source.source_type))?;
-
-    let tracks = library::list_tracks_by_source(pool, source_id).await?;
-    Ok(tracks.into_iter().map(|t| t.file_path).collect())
-}
-
 /// Resolve a playable stream URL for a recommendation track via nadekodon (yt-dlp).
 pub async fn resolve_stream_url(
     pool: &DatabasePool,

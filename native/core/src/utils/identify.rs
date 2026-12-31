@@ -151,14 +151,14 @@ fn tawai_local_root(source: &LibrarySourceInfo) -> Option<String> {
 pub async fn apply_identification(
     pool: &DatabasePool,
     user_id: &str,
-    role: &str,
+    _role: &str,
     params: &ApplyIdentificationParams,
     master_key: &KeyBytes,
     global_pattern: &str,
     client: &reqwest::Client,
     _context: Weak<AppContext>,
 ) -> Result<ApplyIdentificationOutcome> {
-    let (source, file_path, download_folder) =
+    let (initial_source, download_file_path, download_folder) =
         if let Some(source_id) = params.target_source_id.as_deref() {
             let source = library_source::get_source_by_id(pool, source_id, master_key)
                 .await?
@@ -167,19 +167,25 @@ pub async fn apply_identification(
                 .file_path
                 .as_deref()
                 .ok_or_else(|| anyhow!("file_path is required for download-folder apply"))?;
-            (source, file_path.to_string(), true)
+            (source, Some(file_path.to_string()), true)
         } else {
-            let track = library::lookup_track(pool, &params.track_id)
-                .await?
-                .ok_or_else(|| anyhow!("Track not found"))?;
             let source =
                 library_source::get_source_info_by_track_id(pool, &params.track_id, master_key)
                     .await?
-                    .ok_or_else(|| anyhow!("Library source for track not found"))?;
-            (source, track.file_path.clone(), false)
+                    .ok_or_else(|| anyhow!("Track not found or has no library source"))?;
+            (source, None, false)
         };
 
-    library_source::ensure_source_access(&source, user_id, role)?;
+    let authorized = library_source::authorize_source_mutation(
+        pool,
+        &initial_source,
+        user_id,
+        master_key,
+        library_source::SourceAccessMode::Write,
+    )
+    .await?;
+    let mutation_guard = authorized.into_guard();
+    let source = mutation_guard.source();
     if !source.rules.is_editable(&source.source_type) {
         return Err(anyhow!(
             "Cannot apply identification to non-editable source: {}",
@@ -193,7 +199,7 @@ pub async fn apply_identification(
     // changes. The mirror itself is best-effort — any failure below just drops
     // it.
     let remote_backing: Option<(crate::libsources::tawai::RemoteConn, TrackInfo)> =
-        if source.source_type == "tawai" && params.target_source_id.is_none() {
+        if source.source_type == "tawai" && !download_folder {
             match crate::libsources::tawai::resolve_remote_track(
                 None,
                 client,
@@ -216,34 +222,16 @@ pub async fn apply_identification(
             None
         };
 
-    let authorized = library_source::authorize_source_mutation(
-        pool,
-        &source,
-        user_id,
-        master_key,
-        library_source::SourceAccessMode::Write,
-    )
-    .await?;
-    let mutation_guard = authorized.into_guard();
-    let source = mutation_guard.source();
-    if !source.rules.is_editable(&source.source_type) {
-        return Err(anyhow!(
-            "Cannot apply identification to non-editable source: {}",
-            source.source_type
-        ));
-    }
-
     let (track, file_path) = if download_folder {
-        (None, file_path)
+        (
+            None,
+            download_file_path.expect("download-folder flow validates file_path"),
+        )
     } else {
         let track = library::lookup_track(pool, &params.track_id)
             .await?
             .ok_or_else(|| anyhow!("Track not found"))?;
-        let fresh_source =
-            library_source::get_source_info_by_track_id(pool, &params.track_id, master_key)
-                .await?
-                .ok_or_else(|| anyhow!("Library source for track not found"))?;
-        if fresh_source.id != source.id {
+        if !library_source::track_belongs_to_source(pool, &params.track_id, &source.id).await? {
             return Err(anyhow!("Track moved to a different library source"));
         }
         let file_path = track.file_path.clone();

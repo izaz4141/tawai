@@ -125,27 +125,6 @@ pub fn detect_difference(
     })
 }
 
-/// Expensive: parse tags + hashes only for the given subset of paths.
-/// `paths` must be a subset of what `enumerate_paths` would return.
-pub fn scan_paths(url: &str, paths: &[String], read_only: bool) -> Result<Vec<ParsedTrack>> {
-    let wanted: HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
-    let dir = Path::new(url);
-    let mut tracks = Vec::new();
-    for file_path in walk_directory(dir) {
-        let path_str = file_path.to_string_lossy().to_string();
-        if !wanted.contains(path_str.as_str()) {
-            continue;
-        }
-        match scan_file(&file_path, read_only) {
-            Ok(track) => tracks.push(track),
-            Err(e) => {
-                logger::warn(&format!("Failed to scan {}: {}", file_path.display(), e));
-            }
-        }
-    }
-    Ok(tracks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

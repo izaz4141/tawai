@@ -33,38 +33,18 @@ pub async fn handle_create(
         let db = state.context.db().await;
         let pool = db.pool();
         let client = state.context.client().clone();
-        let result = if let Some(parser) = tawai_core::libsources::get_parser(
-            &req.source_type,
-            client.clone(),
+        let result = tawai_core::libsources::recommendation::download(
+            pool,
+            &req.url,
+            &req.dest,
+            &client,
+            &cfg,
+            &req.user_id,
+            req.extra.as_deref(),
+            &mk,
             Arc::downgrade(&state.context),
-        ) {
-            parser
-                .download(
-                    pool,
-                    &req.url,
-                    &req.dest,
-                    &client,
-                    &cfg,
-                    &req.user_id,
-                    req.extra.as_deref(),
-                    &mk,
-                    Arc::downgrade(&state.context),
-                )
-                .await
-        } else {
-            tawai_core::libsources::recommendation::download(
-                pool,
-                &req.url,
-                &req.dest,
-                &client,
-                &cfg,
-                &req.user_id,
-                req.extra.as_deref(),
-                &mk,
-                Arc::downgrade(&state.context),
-            )
-            .await
-        };
+        )
+        .await;
         return match result {
             Ok(download_id) => Json(DownloadCreateResponse {
                 id: req.id,

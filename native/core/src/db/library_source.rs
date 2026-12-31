@@ -59,6 +59,65 @@ pub(super) fn library_source_from_row(
     }
 }
 
+pub(super) type TrackDeleteRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+);
+
+pub(super) fn track_delete_target_from_row(
+    row: TrackDeleteRow,
+    master_key: &KeyBytes,
+) -> TrackDeleteTarget {
+    let (
+        file_path,
+        file_hash,
+        added_at,
+        id,
+        source_type,
+        urls_json,
+        name,
+        owner_id,
+        access_rule,
+        last_sync_at,
+        created_at,
+        updated_at,
+        rules_json,
+    ) = row;
+    TrackDeleteTarget {
+        instance: TrackDeleteInstance {
+            file_path,
+            file_hash,
+            added_at,
+        },
+        source: library_source_from_row(
+            (
+                id,
+                source_type,
+                urls_json,
+                name,
+                owner_id,
+                access_rule,
+                last_sync_at,
+                created_at,
+                updated_at,
+                rules_json,
+            ),
+            master_key,
+        ),
+    }
+}
+
 pub struct ResolvedTagWriteTarget {
     pub canonical_path: PathBuf,
     pub track_id: Option<String>,
@@ -66,20 +125,30 @@ pub struct ResolvedTagWriteTarget {
     pub source: Option<LibrarySourceInfo>,
 }
 
-#[derive(Clone)]
-pub struct TrackDeleteTarget {
-    pub source: LibrarySourceInfo,
+#[derive(Clone, PartialEq, Eq)]
+pub struct TrackDeleteInstance {
     pub file_path: String,
     pub file_hash: Option<String>,
     pub added_at: String,
 }
 
-impl TrackDeleteTarget {
+impl TrackDeleteInstance {
     pub fn same_track_instance(&self, other: &Self) -> bool {
-        self.source.id == other.source.id
-            && self.file_path == other.file_path
+        self.file_path == other.file_path
             && self.file_hash == other.file_hash
             && self.added_at == other.added_at
+    }
+}
+
+#[derive(Clone)]
+pub struct TrackDeleteTarget {
+    pub source: LibrarySourceInfo,
+    pub instance: TrackDeleteInstance,
+}
+
+impl TrackDeleteTarget {
+    pub fn same_track_instance(&self, other: &Self) -> bool {
+        self.source.id == other.source.id && self.instance.same_track_instance(&other.instance)
     }
 }
 
@@ -511,27 +580,6 @@ pub async fn list_all_sources(
 }
 
 #[tracing::instrument(
-    name = "db.library_source.get_source_by_track_id",
-    skip_all,
-    fields(db.system = pool.kind(), db.operation.name = "get_source_by_track_id"),
-    err
-)]
-pub async fn get_source_by_track_id(
-    pool: &DatabasePool,
-    track_id: &str,
-    master_key: &KeyBytes,
-) -> Result<Option<(String, String)>> {
-    match pool {
-        DatabasePool::Sqlite(p) => {
-            super::library_source_sq::get_source_by_track_id(p, track_id, master_key).await
-        }
-        DatabasePool::Postgres(p) => {
-            super::library_source_pg::get_source_by_track_id(p, track_id, master_key).await
-        }
-    }
-}
-
-#[tracing::instrument(
     name = "db.library_source.get_source_by_id",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "get_source_by_id"),
@@ -597,6 +645,42 @@ pub async fn get_track_delete_target(
 }
 
 #[tracing::instrument(
+    name = "db.library_source.get_track_delete_instance",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "get_track_delete_instance"),
+    err
+)]
+pub async fn get_track_delete_instance(
+    pool: &DatabasePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<Option<TrackDeleteInstance>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_source_sq::get_track_delete_instance(p, track_id, source_id).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_source_pg::get_track_delete_instance(p, track_id, source_id).await
+        }
+    }
+}
+
+pub async fn track_belongs_to_source(
+    pool: &DatabasePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<bool> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_source_sq::track_belongs_to_source(p, track_id, source_id).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_source_pg::track_belongs_to_source(p, track_id, source_id).await
+        }
+    }
+}
+
+#[tracing::instrument(
     name = "db.library_source.get_source_by_url_and_owner",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "get_source_by_url_and_owner"),
@@ -629,21 +713,6 @@ pub async fn get_source_by_url_and_owner(
                 master_key,
             )
             .await
-        }
-    }
-}
-
-#[tracing::instrument(
-    name = "db.library_source.get_urls_for_scan",
-    skip_all,
-    fields(db.system = pool.kind(), db.operation.name = "get_urls_for_scan"),
-    err
-)]
-pub async fn get_urls_for_scan(pool: &DatabasePool, master_key: &KeyBytes) -> Result<Vec<String>> {
-    match pool {
-        DatabasePool::Sqlite(p) => super::library_source_sq::get_urls_for_scan(p, master_key).await,
-        DatabasePool::Postgres(p) => {
-            super::library_source_pg::get_urls_for_scan(p, master_key).await
         }
     }
 }
@@ -684,26 +753,6 @@ pub async fn touch_source_sync_at(pool: &DatabasePool, source_id: &str) -> Resul
         }
         DatabasePool::Postgres(p) => {
             super::library_source_pg::touch_source_sync_at(p, source_id).await
-        }
-    }
-}
-
-#[tracing::instrument(
-    name = "db.library_source.get_rules_by_track_id",
-    skip_all,
-    fields(db.system = pool.kind(), db.operation.name = "get_rules_by_track_id"),
-    err
-)]
-pub async fn get_rules_by_track_id(
-    pool: &DatabasePool,
-    track_id: &str,
-) -> Result<Option<SourceRules>> {
-    match pool {
-        DatabasePool::Sqlite(p) => {
-            super::library_source_sq::get_rules_by_track_id(p, track_id).await
-        }
-        DatabasePool::Postgres(p) => {
-            super::library_source_pg::get_rules_by_track_id(p, track_id).await
         }
     }
 }

@@ -861,7 +861,7 @@ pub struct ExpectedTrackInstance {
 }
 
 impl ExpectedTrackInstance {
-    fn matches(&self, target: &super::library_source::TrackDeleteTarget) -> bool {
+    fn matches(&self, target: &super::library_source::TrackDeleteInstance) -> bool {
         self.file_path == target.file_path
             && self.file_hash == target.file_hash
             && self.added_at == target.added_at
@@ -871,7 +871,7 @@ impl ExpectedTrackInstance {
 fn validate_expected_instance(
     track_id: &str,
     expected: Option<&ExpectedTrackInstance>,
-    target: &super::library_source::TrackDeleteTarget,
+    target: &super::library_source::TrackDeleteInstance,
 ) -> Result<(), AppError> {
     if let Some(expected) = expected
         && !expected.matches(target)
@@ -889,11 +889,9 @@ async fn validate_track_delete_state(
     pool: &DatabasePool,
     source: &crate::signals::library::LibrarySourceInfo,
     track_id: &str,
-    master_key: &KeyBytes,
-) -> Result<super::library_source::TrackDeleteTarget, AppError> {
-    super::library_source::get_track_delete_target(pool, track_id, master_key)
+) -> Result<super::library_source::TrackDeleteInstance, AppError> {
+    super::library_source::get_track_delete_instance(pool, track_id, &source.id)
         .await?
-        .filter(|target| target.source.id == source.id)
         .ok_or_else(|| {
             AppError::not_found(format!("Track {track_id} not found or has no source"))
                 .with_code(CODE_TRACK_NOT_FOUND)
@@ -954,7 +952,7 @@ pub async fn delete_track_expecting_instance(
             AppError::not_found(format!("Track {track_id} not found or has no source"))
                 .with_code(CODE_TRACK_NOT_FOUND)
         })?;
-    validate_expected_instance(track_id, expected_instance, &initial_target)?;
+    validate_expected_instance(track_id, expected_instance, &initial_target.instance)?;
     let initial_source = initial_target.source;
     if let Some(expected_source_id) = expected_source_id
         && initial_source.id != expected_source_id
@@ -974,10 +972,10 @@ pub async fn delete_track_expecting_instance(
     )
     .await?;
     let mut source = authorized.source().clone();
-    let parser = crate::libsources::get_parser(&source.source_type, client.clone(), context);
+    let mut parser = crate::libsources::get_parser(source.clone(), client.clone(), context);
 
     let mut mutation_guard = Some(authorized.into_guard());
-    let mut target = validate_track_delete_state(pool, &source, track_id, master_key).await?;
+    let mut target = validate_track_delete_state(pool, &source, track_id).await?;
     validate_expected_instance(track_id, expected_instance, &target)?;
     let forward_remote = propagate && source.rules.propagate_deletes;
 
@@ -990,15 +988,8 @@ pub async fn delete_track_expecting_instance(
 
         match peer_source.source_type.as_str() {
             "tawai" => {
-                if let Some(crate::libsources::SourceParser::Tawai(tawai)) = parser.as_ref() {
-                    match tawai
-                        .propagate_remote_delete(
-                            Some(track_id),
-                            Some(&peer_source.id),
-                            &peer_source.urls,
-                        )
-                        .await
-                    {
+                if let Some(parser) = parser.as_ref() {
+                    match parser.propagate_remote_delete(Some(track_id)).await {
                         Ok(summary) => {
                             remote_deleted = summary.deleted_peers() > 0;
                         }
@@ -1042,9 +1033,7 @@ pub async fn delete_track_expecting_instance(
                             pool,
                             &peer_file_path,
                             Some(track_id),
-                            Some(&peer_source.id),
                             &url,
-                            &peer_source.urls,
                             crate::libsources::DeleteOptions {
                                 propagate_remote: true,
                                 delete_local_file: false,
@@ -1076,7 +1065,8 @@ pub async fn delete_track_expecting_instance(
             }
         };
         source = guard.source().clone();
-        target = match validate_track_delete_state(pool, &source, track_id, master_key).await {
+        parser = parser.map(|parser| parser.with_source(source.clone()));
+        target = match validate_track_delete_state(pool, &source, track_id).await {
             Ok(target) => target,
             Err(e) => {
                 if remote_deleted {
@@ -1114,9 +1104,7 @@ pub async fn delete_track_expecting_instance(
                     pool,
                     &target.file_path,
                     Some(track_id),
-                    Some(&source.id),
                     "",
-                    &source.urls,
                     crate::libsources::DeleteOptions {
                         propagate_remote: false,
                         delete_local_file: true,

@@ -266,8 +266,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         return;
                     }
-                    let body = if request.starts_with("GET /api/tawai/library/tracks/by-source/")
-                    {
+                    let body = if request.starts_with("GET /api/tawai/library/tracks/by-source/") {
                         r#"{"id":"","tracks":[{"id":"track-1"}]}"#
                     } else {
                         "{}"

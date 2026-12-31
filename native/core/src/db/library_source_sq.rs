@@ -2,7 +2,7 @@ use anyhow::Result;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::db::library_source::{TrackDeleteTarget, UpdateSourceOutcome};
+use crate::db::library_source::{TrackDeleteInstance, TrackDeleteTarget, UpdateSourceOutcome};
 use crate::error::{AppError, CODE_DUPLICATE_SOURCE};
 use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
@@ -21,12 +21,6 @@ fn parse_urls(json: &str) -> Vec<String> {
 fn encrypt_urls(urls: &[String], master_key: &KeyBytes) -> Vec<String> {
     urls.iter()
         .map(|u| crate::libsources::tawai::encrypt_url(u, master_key))
-        .collect()
-}
-
-fn decrypt_urls(urls: Vec<String>, master_key: &KeyBytes) -> Vec<String> {
-    urls.into_iter()
-        .map(|u| crate::libsources::tawai::decrypt_url(&u, master_key))
         .collect()
 }
 
@@ -177,26 +171,6 @@ pub async fn get_source_by_id(
     Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
-pub async fn get_source_by_track_id(
-    pool: &SqlitePool,
-    track_id: &str,
-    master_key: &KeyBytes,
-) -> Result<Option<(String, String)>> {
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT ls.source_type, ls.urls FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = ?",
-    )
-    .bind(track_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(source_type, urls_json)| {
-        let urls = decrypt_urls(parse_urls(&urls_json), master_key);
-        (
-            source_type,
-            serde_json::to_string(&urls).unwrap_or(urls_json),
-        )
-    }))
-}
-
 pub async fn get_source_info_by_track_id(
     pool: &SqlitePool,
     track_id: &str,
@@ -222,54 +196,42 @@ pub async fn get_track_delete_target(
     .bind(track_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
+    Ok(row.map(|row| super::library_source::track_delete_target_from_row(row, master_key)))
+}
+
+pub async fn get_track_delete_instance(
+    pool: &SqlitePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<Option<TrackDeleteInstance>> {
+    let row = sqlx::query_as::<_, (String, Option<String>, String)>(
+        "SELECT t.file_path, t.file_hash, t.added_at FROM tracks t WHERE t.id = ? AND t.source_id = ?",
+    )
+    .bind(track_id)
+    .bind(source_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(
+        row.map(|(file_path, file_hash, added_at)| TrackDeleteInstance {
             file_path,
             file_hash,
             added_at,
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-            rules_json,
-        )| {
-            TrackDeleteTarget {
-                file_path,
-                file_hash,
-                added_at,
-                source: super::library_source::library_source_from_row(
-                    (
-                        id,
-                        source_type,
-                        urls_json,
-                        name,
-                        owner_id,
-                        access_rule,
-                        last_sync_at,
-                        created_at,
-                        updated_at,
-                        rules_json,
-                    ),
-                    master_key,
-                ),
-            }
-        },
-    ))
+        }),
+    )
 }
 
-pub async fn get_urls_for_scan(pool: &SqlitePool, master_key: &KeyBytes) -> Result<Vec<String>> {
-    let rows = sqlx::query_scalar::<_, String>("SELECT urls FROM library_sources")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows
-        .iter()
-        .flat_map(|json| decrypt_urls(parse_urls(json), master_key))
-        .collect())
+pub async fn track_belongs_to_source(
+    pool: &SqlitePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<bool> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = ? AND source_id = ?")
+            .bind(track_id)
+            .bind(source_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(count > 0)
 }
 
 pub async fn get_source_by_url_and_owner(
@@ -321,19 +283,6 @@ pub async fn upsert_source(
     .fetch_one(pool)
     .await?;
     Ok(result)
-}
-
-pub async fn get_rules_by_track_id(
-    pool: &SqlitePool,
-    track_id: &str,
-) -> Result<Option<SourceRules>> {
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT ls.source_type, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = ?",
-    )
-    .bind(track_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(source_type, rules_json)| SourceRules::parse_for(&source_type, &rules_json)))
 }
 
 pub async fn update_source(

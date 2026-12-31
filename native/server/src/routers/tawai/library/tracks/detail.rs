@@ -36,16 +36,17 @@ pub async fn handle_get_track(
                 Ok(key) => key,
                 Err(status) => return status.into_response(),
             };
-            let (source_type, urls_json) =
-                library_source::get_source_by_track_id(db.pool(), &t.id, &mk)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-            let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+            let source = library_source::get_source_info_by_track_id(db.pool(), &t.id, &mk)
+                .await
+                .ok()
+                .flatten();
+            let urls = source
+                .as_ref()
+                .map(|s| s.urls.as_slice())
+                .unwrap_or_default();
             let mut resolver = tawai_core::libsources::SourceUrlResolver::new();
             let url = match resolver
-                .resolve(&urls, Some(state.context.client()), Some(&t.file_path))
+                .resolve(urls, Some(state.context.client()), Some(&t.file_path))
                 .await
             {
                 Ok(u) => u,
@@ -55,9 +56,8 @@ pub async fn handle_get_track(
             let cfg = state.context.cfg().await;
             let (resolved_path, _headers) = resolve_track_source(
                 &t.file_path,
-                &source_type,
+                source.as_ref(),
                 &url,
-                &urls,
                 state.context.client(),
                 Some(db.pool()),
                 Some(&cfg),

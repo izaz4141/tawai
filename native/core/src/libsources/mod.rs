@@ -81,7 +81,6 @@ impl std::fmt::Debug for ScannedTrack {
 pub struct SourceScanPolicy<'a> {
     pub pool: &'a DatabasePool,
     pub master_key: &'a KeyBytes,
-    pub source: &'a LibrarySourceInfo,
 }
 
 impl Deref for ParsedTrack {
@@ -257,20 +256,34 @@ impl SourceUrlResolver {
     }
 }
 
-pub enum SourceParser {
+enum ParserBackend {
     Local,
     Jellyfin(jellyfin::JellyfinParser),
     Tawai(tawai::TawaiParser),
     Recommendation(RecommendationSource),
 }
 
+pub struct SourceParser {
+    source: LibrarySourceInfo,
+    backend: ParserBackend,
+}
+
 impl SourceParser {
+    pub fn source(&self) -> &LibrarySourceInfo {
+        &self.source
+    }
+
+    pub fn with_source(mut self, source: LibrarySourceInfo) -> Self {
+        self.source = source;
+        self
+    }
+
     const fn kind(&self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Jellyfin(_) => "jellyfin",
-            Self::Tawai(_) => "tawai",
-            Self::Recommendation(_) => "recommendation",
+        match &self.backend {
+            ParserBackend::Local => "local",
+            ParserBackend::Jellyfin(_) => "jellyfin",
+            ParserBackend::Tawai(_) => "tawai",
+            ParserBackend::Recommendation(_) => "recommendation",
         }
     }
 
@@ -279,52 +292,23 @@ impl SourceParser {
         skip_all,
         fields(tawai.outbound.service = self.kind(), otel.kind = "client")
     )]
-    pub async fn enumerate_tracks(
-        &self,
-        pool: &DatabasePool,
-        url: &str,
-        urls: &[String],
-        master_key: &KeyBytes,
-    ) -> Result<Vec<EnumeratedTrack>> {
-        let outbound = match self {
-            SourceParser::Jellyfin(_) => true,
-            SourceParser::Tawai(_) => urls.iter().any(|url| url.starts_with("tawai://")),
-            SourceParser::Local | SourceParser::Recommendation(_) => false,
+    pub async fn enumerate_tracks(&self, url: &str) -> Result<Vec<EnumeratedTrack>> {
+        let outbound = match &self.backend {
+            ParserBackend::Jellyfin(_) => true,
+            ParserBackend::Tawai(_) => self
+                .source
+                .urls
+                .iter()
+                .any(|url| url.starts_with("tawai://")),
+            ParserBackend::Local | ParserBackend::Recommendation(_) => false,
         };
-        let result = match self {
-            SourceParser::Local => local::enumerate_paths(url).map(path_only_tracks),
-            SourceParser::Jellyfin(p) => p.enumerate_paths(url).await.map(path_only_tracks),
-            SourceParser::Tawai(p) => p.enumerate_tracks(url, urls).await,
-            SourceParser::Recommendation(rec) => {
-                recommendation::enumerate_paths(pool, rec, master_key)
-                    .await
-                    .map(path_only_tracks)
+        let result = match &self.backend {
+            ParserBackend::Local => local::enumerate_paths(url).map(path_only_tracks),
+            ParserBackend::Jellyfin(p) => p.enumerate_paths(url).await.map(path_only_tracks),
+            ParserBackend::Tawai(p) => p.enumerate_tracks(&self.source).await,
+            ParserBackend::Recommendation(_) => {
+                anyhow::bail!("recommendation sources are synced, not scanned")
             }
-        };
-        if outbound {
-            metrics::record_outbound(self.kind(), result.is_ok());
-        }
-        result
-    }
-
-    #[tracing::instrument(
-        name = "tawai.outbound.scan_paths",
-        skip_all,
-        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
-    )]
-    pub async fn scan_paths(
-        &self,
-        url: &str,
-        urls: &[String],
-        paths: &[String],
-        read_only: bool,
-    ) -> Result<Vec<ParsedTrack>> {
-        let outbound = matches!(self, SourceParser::Jellyfin(_));
-        let result = match self {
-            SourceParser::Local => local::scan_paths(url, paths, read_only),
-            SourceParser::Jellyfin(p) => p.scan_paths(url, paths).await,
-            SourceParser::Tawai(p) => p.scan_paths(url, urls, paths, read_only).await,
-            SourceParser::Recommendation(_) => Ok(vec![]),
         };
         if outbound {
             metrics::record_outbound(self.kind(), result.is_ok());
@@ -347,15 +331,15 @@ impl SourceParser {
         own_rows: &[(String, String)],
         foreign_ids: &HashSet<String>,
     ) -> Result<ScanDiff> {
-        match self {
-            SourceParser::Local | SourceParser::Jellyfin(_) => {
+        match &self.backend {
+            ParserBackend::Local | ParserBackend::Jellyfin(_) => {
                 let enumerated: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
                 let db_paths: HashSet<String> =
                     own_rows.iter().map(|(_, path)| path.clone()).collect();
                 local::detect_difference(&enumerated, &db_paths)
             }
-            SourceParser::Tawai(p) => p.detect_difference(entries, own_rows, foreign_ids).await,
-            SourceParser::Recommendation(_) => {
+            ParserBackend::Tawai(p) => p.detect_difference(entries, own_rows, foreign_ids).await,
+            ParserBackend::Recommendation(_) => {
                 // Synced, not scanned: nothing to diff.
                 Ok(ScanDiff::default())
             }
@@ -365,19 +349,18 @@ impl SourceParser {
     pub async fn scan_file(
         &self,
         url: &str,
-        urls: &[String],
         file_path: &str,
         track_id: Option<&str>,
-        read_only: bool,
         policy: Option<&SourceScanPolicy<'_>>,
         log_tx: &Option<LogSender>,
     ) -> Result<ScannedTrack> {
-        match self {
-            SourceParser::Local => match (read_only, policy) {
+        let read_only = self.source.rules.read_only;
+        match &self.backend {
+            ParserBackend::Local => match (read_only, policy) {
                 (false, Some(policy)) => {
                     match crate::db::library_source::guard_source_mutation(
                         policy.pool,
-                        policy.source,
+                        &self.source,
                         policy.master_key,
                     )
                     .await
@@ -393,15 +376,15 @@ impl SourceParser {
                 }
                 _ => local::scan_file(Path::new(file_path), read_only).map(ScannedTrack::unguarded),
             },
-            SourceParser::Jellyfin(p) => p
+            ParserBackend::Jellyfin(p) => p
                 .scan_file(url, file_path, log_tx)
                 .await
                 .map(ScannedTrack::unguarded),
-            SourceParser::Tawai(p) => {
-                p.scan_file(url, urls, file_path, track_id, read_only, policy, log_tx)
+            ParserBackend::Tawai(p) => {
+                p.scan_file(file_path, track_id, &self.source, policy, log_tx)
                     .await
             }
-            SourceParser::Recommendation(_) => {
+            ParserBackend::Recommendation(_) => {
                 anyhow::bail!("recommendation sources are synced, not scanned")
             }
         }
@@ -417,23 +400,22 @@ impl SourceParser {
         pool: &DatabasePool,
         file_path: &str,
         url: &str,
-        urls: &[String],
         client: &reqwest::Client,
         cfg: Option<&AppConfig>,
     ) -> Result<(String, Vec<(String, String)>)> {
-        let outbound = match self {
-            SourceParser::Local => false,
-            SourceParser::Tawai(_) => !Path::new(file_path).is_file(),
-            SourceParser::Jellyfin(_) | SourceParser::Recommendation(_) => true,
+        let outbound = match &self.backend {
+            ParserBackend::Local => false,
+            ParserBackend::Tawai(_) => !Path::new(file_path).is_file(),
+            ParserBackend::Jellyfin(_) | ParserBackend::Recommendation(_) => true,
         };
-        let result = match self {
-            SourceParser::Local => Ok((file_path.to_string(), vec![])),
-            SourceParser::Jellyfin(p) => p.resolve_stream_url(file_path, url).await,
-            SourceParser::Tawai(p) => {
-                p.resolve_stream_url(pool, file_path, url, urls, client, cfg)
+        let result = match &self.backend {
+            ParserBackend::Local => Ok((file_path.to_string(), vec![])),
+            ParserBackend::Jellyfin(p) => p.resolve_stream_url(file_path, url).await,
+            ParserBackend::Tawai(p) => {
+                p.resolve_stream_url(pool, file_path, &self.source, client, cfg)
                     .await
             }
-            SourceParser::Recommendation(_) => {
+            ParserBackend::Recommendation(_) => {
                 recommendation::resolve_stream_url(pool, file_path, client, cfg).await
             }
         };
@@ -450,68 +432,41 @@ impl SourceParser {
         skip_all,
         fields(tawai.outbound.service = self.kind(), otel.kind = "client")
     )]
+    pub async fn propagate_remote_delete(
+        &self,
+        track_id: Option<&str>,
+    ) -> Result<tawai::PropagateRemoteDeleteSummary> {
+        match &self.backend {
+            ParserBackend::Tawai(p) => p.propagate_remote_delete(track_id, &self.source).await,
+            _ => anyhow::bail!("remote delete propagation requires a tawai source"),
+        }
+    }
+
     pub async fn delete(
         &self,
         pool: &DatabasePool,
         file_path: &str,
         track_id: Option<&str>,
-        source_id: Option<&str>,
         url: &str,
-        urls: &[String],
         options: DeleteOptions,
     ) -> Result<()> {
         let outbound = options.propagate_remote
-            && matches!(self, SourceParser::Jellyfin(_) | SourceParser::Tawai(_));
-        let result = match self {
-            SourceParser::Local => {
+            && matches!(
+                self.backend,
+                ParserBackend::Jellyfin(_) | ParserBackend::Tawai(_)
+            );
+        let result = match &self.backend {
+            ParserBackend::Local => {
                 if options.delete_local_file {
                     local::delete_file(file_path)
                 } else {
                     Ok(())
                 }
             }
-            SourceParser::Jellyfin(p) => p.delete(file_path, url, options.propagate_remote).await,
-            SourceParser::Tawai(p) => {
-                p.delete(pool, track_id, source_id, file_path, url, urls, options)
-                    .await
-            }
-            SourceParser::Recommendation(_) => {
-                recommendation::delete(pool, track_id, source_id, file_path).await
-            }
-        };
-        if outbound {
-            metrics::record_outbound(self.kind(), result.is_ok());
-        }
-        result
-    }
-
-    #[tracing::instrument(
-        name = "tawai.outbound.download",
-        skip_all,
-        fields(tawai.outbound.service = self.kind(), otel.kind = "client")
-    )]
-    pub async fn download(
-        &self,
-        pool: &DatabasePool,
-        file_path: &str,
-        dest_path: &str,
-        client: &reqwest::Client,
-        cfg: &AppConfig,
-        user_id: &str,
-        extra: Option<&str>,
-        master_key: &KeyBytes,
-        context: Weak<AppContext>,
-    ) -> Result<String> {
-        let outbound = matches!(self, SourceParser::Recommendation(_));
-        let result = match self {
-            SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => {
-                anyhow::bail!("download not supported for this source type")
-            }
-            SourceParser::Recommendation(_) => {
-                recommendation::download(
-                    pool, file_path, dest_path, client, cfg, user_id, extra, master_key, context,
-                )
-                .await
+            ParserBackend::Jellyfin(p) => p.delete(file_path, url, options.propagate_remote).await,
+            ParserBackend::Tawai(p) => p.delete(track_id, file_path, &self.source, options).await,
+            ParserBackend::Recommendation(_) => {
+                recommendation::delete(pool, track_id, Some(&self.source.id), file_path).await
             }
         };
         if outbound {
@@ -528,16 +483,17 @@ impl SourceParser {
     pub async fn sync(
         &self,
         pool: &DatabasePool,
-        source_id: &str,
         client: &reqwest::Client,
         token: &str,
         user_name: &str,
     ) -> Result<(u32, u32)> {
-        let outbound = matches!(self, SourceParser::Recommendation(_));
-        let result = match self {
-            SourceParser::Local | SourceParser::Jellyfin(_) | SourceParser::Tawai(_) => Ok((0, 0)),
-            SourceParser::Recommendation(rec) => {
-                recommendation::sync(pool, rec, source_id, client, token, user_name).await
+        let outbound = matches!(self.backend, ParserBackend::Recommendation(_));
+        let result = match &self.backend {
+            ParserBackend::Local | ParserBackend::Jellyfin(_) | ParserBackend::Tawai(_) => {
+                Ok((0, 0))
+            }
+            ParserBackend::Recommendation(rec) => {
+                recommendation::sync(pool, rec, &self.source.id, client, token, user_name).await
             }
         };
         if outbound {
@@ -547,34 +503,21 @@ impl SourceParser {
     }
 }
 
-/// Build the parser for a source type.
+/// Build the parser for a source.
 ///
 /// `context` is the live app context handle: parsers that need the global
 /// naming pattern read it from the config at every use. Sources that don't
 /// ignore it.
 pub fn get_parser(
-    source_type: &str,
+    source: LibrarySourceInfo,
     client: reqwest::Client,
     context: Weak<AppContext>,
 ) -> Option<SourceParser> {
-    match source_type {
-        "local" => Some(SourceParser::Local),
-        "jellyfin" => Some(SourceParser::Jellyfin(jellyfin::JellyfinParser::new(
-            client,
-        ))),
-        "tawai" => Some(SourceParser::Tawai(tawai::TawaiParser::new(
-            client, context,
-        ))),
-        _ => RecommendationSource::from_key(source_type)
-            .map(|rec| SourceParser::Recommendation(*rec)),
-    }
-}
-
-/// Whether a source's media can be edited in place (rename, move, metadata
-/// edits). Local sources and `tawai` backups are real files on this machine, so
-/// they are editable; anything served remotely (jellyfin, recommendation
-/// sources) is not. Single source of truth for this decision across the
-/// codebase.
-pub fn is_editable(source_type: &str) -> bool {
-    matches!(source_type, "local" | "tawai")
+    let backend = match source.source_type.as_str() {
+        "local" => ParserBackend::Local,
+        "jellyfin" => ParserBackend::Jellyfin(jellyfin::JellyfinParser::new(client)),
+        "tawai" => ParserBackend::Tawai(tawai::TawaiParser::new(client, context)),
+        _ => ParserBackend::Recommendation(*RecommendationSource::from_key(&source.source_type)?),
+    };
+    Some(SourceParser { source, backend })
 }

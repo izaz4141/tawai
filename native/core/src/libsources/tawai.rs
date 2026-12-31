@@ -742,22 +742,21 @@ impl std::fmt::Debug for CommitStagedOutcome {
 }
 
 async fn commit_staged_download(
+    source: &LibrarySourceInfo,
     policy: Option<&SourceScanPolicy<'_>>,
     staged: &mut StagedDownload,
     dest: &Path,
     expected_delete_epoch: Option<u64>,
 ) -> Result<CommitStagedOutcome> {
     if let Some(policy) = policy {
-        match library_source::guard_source_mutation(policy.pool, policy.source, policy.master_key)
-            .await
-        {
+        match library_source::guard_source_mutation(policy.pool, source, policy.master_key).await {
             Ok(guard) => {
                 if let Some(expected) = expected_delete_epoch
-                    && source_delete_epoch(&policy.source.id) != expected
+                    && source_delete_epoch(&source.id) != expected
                 {
                     anyhow::bail!(
                         "tawai source '{}' changed during download; discarding staged file",
-                        policy.source.name
+                        source.name
                     );
                 }
                 tokio::fs::rename(staged.path(), dest).await?;
@@ -777,15 +776,14 @@ async fn commit_staged_download(
 async fn scan_local_backup(
     dest: &Path,
     read_only: bool,
+    source: &LibrarySourceInfo,
     policy: Option<&SourceScanPolicy<'_>>,
 ) -> Result<ScannedTrack> {
     if read_only {
         return local::scan_file(dest, true).map(ScannedTrack::unguarded);
     }
     if let Some(policy) = policy {
-        match library_source::guard_source_mutation(policy.pool, policy.source, policy.master_key)
-            .await
-        {
+        match library_source::guard_source_mutation(policy.pool, source, policy.master_key).await {
             Ok(guard) => {
                 return local::scan_file(dest, false)
                     .map(|track| ScannedTrack::guarded(track, guard));
@@ -1134,9 +1132,9 @@ impl TawaiParser {
     /// when the remote is unreachable.
     pub async fn enumerate_tracks(
         &self,
-        _url: &str,
-        urls: &[String],
+        source: &LibrarySourceInfo,
     ) -> Result<Vec<EnumeratedTrack>> {
+        let urls = &source.urls;
         if let Some(conn) = pick_remote(urls, &self.client).await {
             let root = local_root(urls).unwrap_or("/tmp");
             // Resolved fresh on every call: the pattern is live at every scan
@@ -1201,29 +1199,6 @@ impl TawaiParser {
         Ok(diff)
     }
 
-    /// Bulk scan paths. Path-only helper: it resolves no remote track, so each
-    /// path must already hold a local backup (the scan pipeline supplies ids
-    /// through `scan_file` instead).
-    pub async fn scan_paths(
-        &self,
-        _url: &str,
-        urls: &[String],
-        paths: &[String],
-        read_only: bool,
-    ) -> Result<Vec<ParsedTrack>> {
-        let mut tracks = Vec::new();
-        for p in paths {
-            match self
-                .scan_file(_url, urls, p, None, read_only, None, &None)
-                .await
-            {
-                Ok(t) => tracks.push(t.track),
-                Err(e) => logger::warn(&format!("tawai scan_paths skip {}: {}", p, e)),
-            }
-        }
-        Ok(tracks)
-    }
-
     /// Scan one file: import remote metadata when the local SHA-256 matches
     /// the remote `file_hash`, else (re)download and rescan. Falls back to a
     /// local scan when the remote is unreachable or the hash never matches.
@@ -1236,16 +1211,15 @@ impl TawaiParser {
     /// existing backup is scanned locally.
     pub async fn scan_file(
         &self,
-        _url: &str,
-        urls: &[String],
         file_path: &str,
         track_id: Option<&str>,
-        read_only: bool,
+        source: &LibrarySourceInfo,
         policy: Option<&SourceScanPolicy<'_>>,
         log_tx: &Option<LogSender>,
     ) -> Result<ScannedTrack> {
         let dest = Path::new(file_path);
-        let expected_delete_epoch = policy.map(|p| source_delete_epoch(&p.source.id));
+        let read_only = source.rules.read_only;
+        let expected_delete_epoch = policy.map(|_| source_delete_epoch(&source.id));
         if read_only {
             if !dest.is_file() {
                 anyhow::bail!("tawai read-only scan has no local backup at {file_path}");
@@ -1253,8 +1227,12 @@ impl TawaiParser {
             return local::scan_file(dest, true).map(ScannedTrack::unguarded);
         }
         let resolved = match track_id {
-            Some(id) => resolve_remote_track(None, &self.client, urls, Some(id), None).await,
-            None if dest.is_file() => return scan_local_backup(dest, read_only, policy).await,
+            Some(id) => {
+                resolve_remote_track(None, &self.client, &source.urls, Some(id), None).await
+            }
+            None if dest.is_file() => {
+                return scan_local_backup(dest, read_only, source, policy).await;
+            }
             None => anyhow::bail!("tawai scan_file: no track id and no backup at {file_path}"),
         };
         match resolved {
@@ -1266,6 +1244,7 @@ impl TawaiParser {
                         let mut staged = StagedDownload::new(dest);
                         download_track(&self.client, &conn, &rt, staged.path(), log_tx).await?;
                         let guard = match commit_staged_download(
+                            source,
                             policy,
                             &mut staged,
                             dest,
@@ -1284,7 +1263,7 @@ impl TawaiParser {
                             None => ScannedTrack::unguarded(track),
                         });
                     }
-                    return scan_local_backup(dest, read_only, policy).await;
+                    return scan_local_backup(dest, read_only, source, policy).await;
                 };
 
                 // This loop's budget covers hash-validation redownloads only:
@@ -1317,8 +1296,14 @@ impl TawaiParser {
                     if !staged_hash.eq_ignore_ascii_case(remote_hash) {
                         continue;
                     }
-                    match commit_staged_download(policy, &mut staged, dest, expected_delete_epoch)
-                        .await?
+                    match commit_staged_download(
+                        source,
+                        policy,
+                        &mut staged,
+                        dest,
+                        expected_delete_epoch,
+                    )
+                    .await?
                     {
                         CommitStagedOutcome::Committed(guard) => {
                             let track = tawai_track_to_parsed(&rt, dest, &staged_hash);
@@ -1343,13 +1328,13 @@ impl TawaiParser {
                         remote_hash,
                     ),
                 );
-                scan_local_backup(dest, read_only, policy).await
+                scan_local_backup(dest, read_only, source, policy).await
             }
             // Remote unreachable: still scan an existing local backup (offline
             // mode); a missing file is a genuine error.
             Err(e) => {
                 if dest.is_file() {
-                    scan_local_backup(dest, read_only, policy).await
+                    scan_local_backup(dest, read_only, source, policy).await
                 } else {
                     Err(e)
                 }
@@ -1362,8 +1347,7 @@ impl TawaiParser {
         &self,
         pool: &DatabasePool,
         file_path: &str,
-        _url: &str,
-        urls: &[String],
+        source: &LibrarySourceInfo,
         client: &reqwest::Client,
         _cfg: Option<&AppConfig>,
     ) -> Result<(String, Vec<(String, String)>)> {
@@ -1373,7 +1357,7 @@ impl TawaiParser {
         }
         // Fallback: remote stream
         let (conn, rt) =
-            resolve_remote_track(Some(pool), client, urls, None, Some(file_path)).await?;
+            resolve_remote_track(Some(pool), client, &source.urls, None, Some(file_path)).await?;
         let stream_url = format!("{}/api/tawai/playback/stream/{}", conn.http_base, rt.id);
         Ok((stream_url, vec![("X-API-Key".into(), conn.api_key)]))
     }
@@ -1642,12 +1626,10 @@ impl TawaiParser {
     pub async fn propagate_remote_delete(
         &self,
         track_id: Option<&str>,
-        source_id: Option<&str>,
-        urls: &[String],
+        source: &LibrarySourceInfo,
     ) -> Result<PropagateRemoteDeleteSummary> {
         let track_id = track_id.context("tawai remote delete requires track id")?;
-        let expected_source_id = source_id.context("tawai remote delete requires source id")?;
-        let peers = configured_tawai_delete_peers(urls, expected_source_id)?;
+        let peers = configured_tawai_delete_peers(&source.urls, &source.id)?;
         let mut holders = Vec::new();
         let mut preflight_absent = 0usize;
         for peer in &peers {
@@ -1703,17 +1685,13 @@ impl TawaiParser {
     /// Delete the local backup and optionally forward the delete to peers.
     pub async fn delete(
         &self,
-        _pool: &DatabasePool,
         track_id: Option<&str>,
-        source_id: Option<&str>,
         file_path: &str,
-        _url: &str,
-        urls: &[String],
+        source: &LibrarySourceInfo,
         options: DeleteOptions,
     ) -> Result<()> {
         if options.propagate_remote {
-            self.propagate_remote_delete(track_id, source_id, urls)
-                .await?;
+            self.propagate_remote_delete(track_id, source).await?;
         }
 
         if !options.delete_local_file {
@@ -1725,10 +1703,8 @@ impl TawaiParser {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         };
-        if result.is_ok()
-            && let Some(source_id) = source_id
-        {
-            bump_source_delete_epoch(source_id);
+        if result.is_ok() {
+            bump_source_delete_epoch(&source.id);
         }
         result
     }
@@ -1803,6 +1779,72 @@ mod tests {
 
     use super::*;
     use crate::tools::rename::DEFAULT_PATTERN;
+
+    fn test_source(source_type: &str, urls: &[String], read_only: bool) -> LibrarySourceInfo {
+        let mut rules = crate::libsources::rule::SourceRules::defaults_for(source_type);
+        rules.read_only = read_only;
+        LibrarySourceInfo {
+            id: "shared".to_string(),
+            source_type: source_type.to_string(),
+            urls: urls.to_vec(),
+            name: "Tawai".to_string(),
+            last_sync_at: None,
+            owner_id: "owner-1".to_string(),
+            access_rule: "all".to_string(),
+            rules,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn tawai_source(urls: &[String], read_only: bool) -> LibrarySourceInfo {
+        test_source("tawai", urls, read_only)
+    }
+
+    async fn add_stored_source(
+        pool: &DatabasePool,
+        master_key: &KeyBytes,
+        urls: &[String],
+        name: &str,
+        source_type: &str,
+    ) -> LibrarySourceInfo {
+        let id = crate::db::library_source::add_source(
+            pool,
+            "owner-1",
+            urls,
+            name,
+            source_type,
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for(source_type),
+            master_key,
+        )
+        .await
+        .expect("add source");
+        crate::db::library_source::get_source_by_id(pool, &id, master_key)
+            .await
+            .expect("lookup source")
+            .expect("source")
+    }
+
+    async fn delete_tawai(
+        parser: &TawaiParser,
+        _pool: &DatabasePool,
+        backup: &Path,
+        urls: &[String],
+    ) -> Result<()> {
+        let source = tawai_source(urls, false);
+        parser
+            .delete(
+                Some("track-1"),
+                &as_string(backup),
+                &source,
+                DeleteOptions {
+                    propagate_remote: true,
+                    delete_local_file: true,
+                },
+            )
+            .await
+    }
 
     #[test]
     fn parse_tawai_url_valid() {
@@ -2148,13 +2190,12 @@ mod tests {
         let missing = fixture_path("read-only-missing.wav");
         std::fs::remove_file(&missing).ok();
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+        let source = tawai_source(&["tawai://127.0.0.1:1?scheme=http".to_string()], true);
         let err = parser
             .scan_file(
-                "",
-                &["tawai://127.0.0.1:1?scheme=http".to_string()],
                 &as_string(&missing),
                 Some("remote-id"),
-                true,
+                &source,
                 None,
                 &None,
             )
@@ -2173,16 +2214,9 @@ mod tests {
         std::fs::write(&path, wav_bytes(8)).expect("write wav");
         let before = std::fs::read(&path).expect("read before");
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
+        let source = tawai_source(&["tawai://127.0.0.1:1?scheme=http".to_string()], true);
         let parsed = parser
-            .scan_file(
-                "",
-                &["tawai://127.0.0.1:1?scheme=http".to_string()],
-                &as_string(&path),
-                Some("remote-id"),
-                true,
-                None,
-                &None,
-            )
+            .scan_file(&as_string(&path), Some("remote-id"), &source, None, &None)
             .await
             .expect("read-only scan");
         let after = std::fs::read(&path).expect("read after");
@@ -2353,19 +2387,7 @@ mod tests {
         let (other, other_url) = spawn_peer(TestPeerState::new(&[])).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[holder_url, other_url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        delete_tawai(&parser, &pool, &backup, &[holder_url, other_url])
             .await
             .expect("delete");
 
@@ -2393,19 +2415,7 @@ mod tests {
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
         let urls = vec![first_url.clone(), first_url, second_url];
 
-        parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &urls,
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        delete_tawai(&parser, &pool, &backup, &urls)
             .await
             .expect("delete");
 
@@ -2428,19 +2438,7 @@ mod tests {
         let (second, second_url) = spawn_peer(TestPeerState::new(&[])).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[first_url, second_url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        delete_tawai(&parser, &pool, &backup, &[first_url, second_url])
             .await
             .expect("delete should complete when all peers lack the track");
 
@@ -2463,19 +2461,7 @@ mod tests {
         let (peer, url) = spawn_peer(state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        delete_tawai(&parser, &pool, &backup, &[url])
             .await
             .expect("structured not_found followed by absence should complete");
 
@@ -2499,19 +2485,7 @@ mod tests {
         let (peer, url) = spawn_peer(state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[url])
             .await
             .expect_err("still-listed track must fail delete");
 
@@ -2536,19 +2510,7 @@ mod tests {
         let (_peer, url) = spawn_peer(state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[url])
             .await
             .expect_err("untyped 404 must be a protocol error");
 
@@ -2568,19 +2530,7 @@ mod tests {
         let (_peer, url) = spawn_peer(state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[url])
             .await
             .expect_err("partial peer deletion must fail");
 
@@ -2603,19 +2553,7 @@ mod tests {
         let (_failing, failing_url) = spawn_peer(failing).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[holder_url, failing_url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[holder_url, failing_url])
             .await
             .expect_err("peer list failure must abort delete");
 
@@ -2642,19 +2580,7 @@ mod tests {
         let (second, second_url) = spawn_peer(second_state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[first_url, second_url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[first_url, second_url])
             .await
             .expect_err("later peer failure must abort delete");
 
@@ -2707,19 +2633,7 @@ mod tests {
         let (peer, url) = spawn_peer(state).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        delete_tawai(&parser, &pool, &backup, &[url])
             .await
             .expect("delete");
 
@@ -2750,18 +2664,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             Duration::from_secs(8),
-            parser.delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            ),
+            delete_tawai(&parser, &pool, &backup, &[url]),
         )
         .await
         .expect("peer list deadline must expire before outer timeout")
@@ -2783,18 +2686,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             Duration::from_secs(8),
-            parser.delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[first_url, stalled_url],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            ),
+            delete_tawai(&parser, &pool, &backup, &[first_url, stalled_url]),
         )
         .await
         .expect("delete deadline must expire before outer timeout")
@@ -2836,8 +2728,9 @@ mod tests {
         let (peer, url) = spawn_peer(TestPeerState::new(&[])).await;
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
+        let source = tawai_source(&[url], false);
         let summary = parser
-            .propagate_remote_delete(Some("track-1"), Some("shared"), &[url])
+            .propagate_remote_delete(Some("track-1"), &source)
             .await
             .expect("no-holder propagation");
 
@@ -2860,19 +2753,7 @@ mod tests {
         let mismatch = url.replace("source_id=shared", "source_id=other");
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
-        let err = parser
-            .delete(
-                &pool,
-                Some("track-1"),
-                Some("shared"),
-                &as_string(&backup),
-                "",
-                &[mismatch],
-                DeleteOptions {
-                    propagate_remote: true,
-                    delete_local_file: true,
-                },
-            )
+        let err = delete_tawai(&parser, &pool, &backup, &[mismatch])
             .await
             .expect_err("peer source mismatch must fail");
 
@@ -2907,25 +2788,14 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0x44u8; 32]);
         let root_dir = tempfile::tempdir().expect("root dir");
-        let source = crate::db::library_source::get_source_by_id(
+        let source = add_stored_source(
             &pool,
-            &crate::db::library_source::add_source(
-                &pool,
-                "owner-1",
-                &[root_dir.path().to_string_lossy().to_string()],
-                "Local",
-                "local",
-                "all",
-                &crate::libsources::rule::SourceRules::defaults_for("local"),
-                &mk,
-            )
-            .await
-            .expect("add source"),
             &mk,
+            &[root_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
         )
-        .await
-        .expect("lookup source")
-        .expect("source");
+        .await;
         let filename = format!(
             "tawai-import-collision-{}-{}.mp3",
             std::process::id(),
@@ -2963,25 +2833,14 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0x45u8; 32]);
         let root_dir = tempfile::tempdir().expect("root dir");
-        let source = crate::db::library_source::get_source_by_id(
+        let source = add_stored_source(
             &pool,
-            &crate::db::library_source::add_source(
-                &pool,
-                "owner-1",
-                &[root_dir.path().to_string_lossy().to_string()],
-                "Local",
-                "local",
-                "all",
-                &crate::libsources::rule::SourceRules::defaults_for("local"),
-                &mk,
-            )
-            .await
-            .expect("add source"),
             &mk,
+            &[root_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
         )
-        .await
-        .expect("lookup source")
-        .expect("source");
+        .await;
         let stem = format!("Imported Song Title {}", std::process::id());
         let filename = format!("{stem}.wav");
 
@@ -3008,25 +2867,10 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
-        let id = crate::db::library_source::add_source(
-            &pool,
-            "owner-1",
-            &[url],
-            "Tawai",
-            "tawai",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
-            &mk,
-        )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        let source = add_stored_source(&pool, &mk, &[url], "Tawai", "tawai").await;
         let outcome = crate::db::library_source::update_source(
             &pool,
-            &id,
+            &source.id,
             &source.owner_id,
             &source.created_at,
             None,
@@ -3052,10 +2896,9 @@ mod tests {
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
 
-        let outcome = commit_staged_download(Some(&policy), &mut staged, &dest, None)
+        let outcome = commit_staged_download(&source, Some(&policy), &mut staged, &dest, None)
             .await
             .expect("commit check");
         assert!(matches!(outcome, CommitStagedOutcome::ReadOnly));
@@ -3069,24 +2912,9 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
-        let id = crate::db::library_source::add_source(
-            &pool,
-            "owner-1",
-            &[url],
-            "Tawai",
-            "tawai",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
-            &mk,
-        )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        let source = add_stored_source(&pool, &mk, &[url], "Tawai", "tawai").await;
         assert!(
-            crate::db::library_source::remove_source(&pool, &id)
+            crate::db::library_source::remove_source(&pool, &source.id)
                 .await
                 .expect("remove source")
         );
@@ -3100,10 +2928,9 @@ mod tests {
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
 
-        let result = commit_staged_download(Some(&policy), &mut staged, &dest, None).await;
+        let result = commit_staged_download(&source, Some(&policy), &mut staged, &dest, None).await;
         let err = match result {
             Ok(_) => panic!("commit must reject a removed source"),
             Err(err) => err,
@@ -3123,22 +2950,7 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xACu8; 32]);
         let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
-        let id = crate::db::library_source::add_source(
-            &pool,
-            "owner-1",
-            &[url],
-            "Tawai",
-            "tawai",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
-            &mk,
-        )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        let source = add_stored_source(&pool, &mk, &[url], "Tawai", "tawai").await;
         let epoch = source_delete_epoch(&source.id);
 
         let dir = tempfile::tempdir().expect("dir");
@@ -3151,10 +2963,9 @@ mod tests {
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
 
-        let err = commit_staged_download(Some(&policy), &mut staged, &dest, Some(epoch))
+        let err = commit_staged_download(&source, Some(&policy), &mut staged, &dest, Some(epoch))
             .await
             .expect_err("stale staged download must be rejected");
         assert!(err.to_string().contains("changed during download"));
@@ -3168,22 +2979,7 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xADu8; 32]);
         let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
-        let id = crate::db::library_source::add_source(
-            &pool,
-            "owner-1",
-            &[url],
-            "Tawai",
-            "tawai",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
-            &mk,
-        )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        let source = add_stored_source(&pool, &mk, &[url], "Tawai", "tawai").await;
 
         let dir = tempfile::tempdir().expect("dir");
         let dest = dir.path().join("track.wav");
@@ -3192,11 +2988,10 @@ mod tests {
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
 
         let CommitStagedOutcome::Committed(Some(guard)) =
-            commit_staged_download(Some(&policy), &mut staged, &dest, None)
+            commit_staged_download(&source, Some(&policy), &mut staged, &dest, None)
                 .await
                 .expect("commit")
         else {
@@ -3229,42 +3024,18 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xAEu8; 32]);
         let url = "tawai://127.0.0.1:1@key?source_id=shared&scheme=http".to_string();
-        let id = crate::db::library_source::add_source(
-            &pool,
-            "owner-1",
-            &[url],
-            "Tawai",
-            "tawai",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
-            &mk,
-        )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        let source = add_stored_source(&pool, &mk, &[url], "Tawai", "tawai").await;
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("tone.wav");
         std::fs::write(&path, wav_bytes(1)).expect("write wav");
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
         let parser = TawaiParser::new(reqwest::Client::new(), Weak::new());
 
         let scanned = parser
-            .scan_file(
-                "",
-                &[],
-                &as_string(&path),
-                None,
-                false,
-                Some(&policy),
-                &None,
-            )
+            .scan_file(&as_string(&path), None, &source, Some(&policy), &None)
             .await
             .expect("local backup scan");
         assert!(
@@ -3291,25 +3062,17 @@ mod tests {
         let (_db_dir, pool) = sqlite_test_pool().await;
         let mk = crate::utils::master_key::key_for_test([0xABu8; 32]);
         let root_dir = tempfile::tempdir().expect("root dir");
-        let id = crate::db::library_source::add_source(
+        let source = add_stored_source(
             &pool,
-            "owner-1",
+            &mk,
             &[root_dir.path().to_string_lossy().to_string()],
             "Local",
             "local",
-            "all",
-            &crate::libsources::rule::SourceRules::defaults_for("local"),
-            &mk,
         )
-        .await
-        .expect("add source");
-        let source = crate::db::library_source::get_source_by_id(&pool, &id, &mk)
-            .await
-            .expect("lookup")
-            .expect("source");
+        .await;
         let outcome = crate::db::library_source::update_source(
             &pool,
-            &id,
+            &source.id,
             &source.owner_id,
             &source.created_at,
             None,
@@ -3332,18 +3095,12 @@ mod tests {
         let policy = SourceScanPolicy {
             pool: &pool,
             master_key: &mk,
-            source: &source,
         };
-        let parsed = crate::libsources::SourceParser::Local
-            .scan_file(
-                "",
-                &[],
-                &as_string(&file),
-                None,
-                false,
-                Some(&policy),
-                &None,
-            )
+        let parser =
+            crate::libsources::get_parser(source.clone(), reqwest::Client::new(), Weak::new())
+                .expect("local parser");
+        let parsed = parser
+            .scan_file("", &as_string(&file), None, Some(&policy), &None)
             .await
             .expect("local scan");
         let after = std::fs::read(&file).expect("read after");

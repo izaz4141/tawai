@@ -106,16 +106,16 @@ impl SourceRules {
     }
 
     pub fn is_editable(&self, source_type: &str) -> bool {
-        crate::libsources::is_editable(source_type) && !self.read_only
+        source_type_is_editable(source_type) && !self.read_only
     }
+}
+
+fn source_type_is_editable(source_type: &str) -> bool {
+    matches!(source_type, "local" | "tawai")
 }
 
 pub fn report_allows_scrobble(rules: &SourceRules, origin_source_type: &str) -> bool {
     rules.scrobble && origin_source_type != "jellyfin"
-}
-
-pub fn source_is_editable(source_type: &str, rules: &SourceRules) -> bool {
-    rules.is_editable(source_type)
 }
 
 #[cfg(test)]
@@ -180,11 +180,13 @@ mod tests {
     fn read_only_blocks_editable_sources_only() {
         let mut rules = SourceRules::defaults_for("local");
         assert!(rules.is_editable("local"));
+        assert!(rules.is_editable("tawai"));
         rules.read_only = true;
         assert!(!rules.is_editable("local"));
 
         let rules = SourceRules::defaults_for("jellyfin");
         assert!(!rules.is_editable("jellyfin"));
+        assert!(!rules.is_editable("recommendation:listenbrainz_weekly"));
     }
 
     #[test]
