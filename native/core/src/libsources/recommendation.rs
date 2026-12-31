@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::db::{database::DatabasePool, library, library_source};
 use crate::dclient::nadekodon::resolve_audio_format;
 use crate::discovery::listenbrainz;
 use crate::metadata::musicbrainz;
-use crate::signals::library::TrackInfo;
+use crate::signals::library::{LibrarySourceInfo, TrackInfo};
 use crate::signals::metadata::RecordingInfo;
 use crate::tools::duplicates;
 use crate::tools::rename::dest_from_root;
@@ -187,6 +188,90 @@ pub async fn delete(
     }
 }
 
+fn resolve_download_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        anyhow::bail!("destination path must be absolute: {}", path.display());
+    }
+
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut end = components.len();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canonical_base = loop {
+        if end == 0 {
+            anyhow::bail!("failed to resolve destination path: {}", path.display());
+        }
+        let prefix: PathBuf = components[..end].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => break resolved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match &components[end - 1] {
+            Component::Normal(name) => suffix.push(name.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                anyhow::bail!("destination path must not contain '..': {}", path.display());
+            }
+            _ => anyhow::bail!("failed to resolve destination path: {}", path.display()),
+        }
+        end -= 1;
+    };
+
+    let mut resolved = canonical_base;
+    for name in suffix.into_iter().rev() {
+        resolved.push(&name);
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "destination path must not contain symlink components: {}",
+                    resolved.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(resolved)
+}
+
+fn match_download_source<'a>(
+    sources: &'a [LibrarySourceInfo],
+    dest: &Path,
+    user_id: &str,
+    role: &str,
+) -> Option<(&'a LibrarySourceInfo, PathBuf)> {
+    let mut best: Option<(&LibrarySourceInfo, PathBuf)> = None;
+    for source in sources {
+        for url in &source.urls {
+            if source.source_type == "tawai" && url.starts_with("tawai://") {
+                continue;
+            }
+            let Ok(root) = resolve_download_path(Path::new(url)) else {
+                continue;
+            };
+            if dest != root && !dest.starts_with(&root) {
+                continue;
+            }
+            let more_specific = match &best {
+                None => true,
+                Some((_, best_root)) => root.components().count() > best_root.components().count(),
+            };
+            if more_specific {
+                best = Some((source, root));
+            }
+        }
+    }
+
+    let (source, root) = best?;
+    if !library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+        || !source.rules.is_editable(&source.source_type)
+    {
+        return None;
+    }
+    Some((source, root))
+}
+
 /// Download a recommendation track: resolve the single direct audio URL via
 /// nadekodon's yt-dlp query (no nadekodon download manager — the stream is one
 /// audio URL, no muxing needed), fetch it directly, write it to the final path
@@ -222,20 +307,11 @@ pub async fn download(
 
     // The destination must be an editable library source root — we cannot place
     // downloaded files onto jellyfin or recommendation sources.
-    let dest = Path::new(dest_path);
-    let editable_sources = library_source::list_all_sources(pool, master_key).await?;
-    let local_source = editable_sources.iter().find(|s| {
-        library_source::can_access_source(&s.owner_id, &account.id, &account.role, &s.access_rule)
-            && s.rules.is_editable(&s.source_type)
-            && s.urls.iter().any(|u| {
-                if s.source_type == "tawai" && u.starts_with("tawai://") {
-                    return false;
-                }
-                let root = Path::new(u);
-                dest == root || dest.starts_with(root)
-            })
-    });
-    let Some(local_source) = local_source else {
+    let dest = resolve_download_path(Path::new(dest_path))?;
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let Some((local_source, resolved_root)) =
+        match_download_source(&sources, &dest, &account.id, &account.role)
+    else {
         anyhow::bail!("destination must be an editable library source: {dest_path}");
     };
 
@@ -253,7 +329,20 @@ pub async fn download(
     } else {
         &format.ext
     };
-    let final_path = dest_from_root(dest_path, &pattern, &tag, ext, &fallback_stem);
+    let final_path = resolve_download_path(&dest_from_root(
+        dest_path,
+        &pattern,
+        &tag,
+        ext,
+        &fallback_stem,
+    ))?;
+    if final_path != resolved_root && !final_path.starts_with(&resolved_root) {
+        anyhow::bail!(
+            "download destination escapes library source '{}': {}",
+            local_source.name,
+            final_path.display()
+        );
+    }
 
     if let Some(parent) = final_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -670,4 +759,109 @@ async fn dedup_or_insert_track(
         .ok();
 
     Some(track_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::libsources::rule::SourceRules;
+
+    fn source(
+        name: &str,
+        root: &Path,
+        owner_id: &str,
+        access_rule: &str,
+        read_only: bool,
+    ) -> LibrarySourceInfo {
+        LibrarySourceInfo {
+            id: name.to_string(),
+            source_type: "local".to_string(),
+            urls: vec![root.to_string_lossy().to_string()],
+            name: name.to_string(),
+            last_sync_at: None,
+            owner_id: owner_id.to_string(),
+            access_rule: access_rule.to_string(),
+            rules: SourceRules {
+                read_only,
+                ..SourceRules::defaults_for("local")
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_nonexistent_destination_from_existing_ancestor() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let dest = root.join("new").join("nested");
+        let resolved = resolve_download_path(&dest).expect("resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&root)
+                .expect("canonical root")
+                .join("new/nested")
+        );
+    }
+
+    #[test]
+    fn rejects_parent_component_in_nonexistent_tail() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("missing").join("..").join("escape");
+        assert!(resolve_download_path(&dest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_component_in_nonexistent_tail() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(temp.path().join("missing-target"), &link).expect("symlink");
+        assert!(resolve_download_path(&link.join("child")).is_err());
+    }
+
+    #[test]
+    fn matches_nonexistent_destination_against_resolved_source_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let sources = vec![source("library", &root, "owner-1", "all", false)];
+        let dest = resolve_download_path(&root.join("new")).expect("resolve dest");
+        let (matched, resolved_root) =
+            match_download_source(&sources, &dest, "user-2", "user").expect("match");
+        assert_eq!(matched.name, "library");
+        assert_eq!(
+            resolved_root,
+            std::fs::canonicalize(&root).expect("canonical")
+        );
+    }
+
+    #[test]
+    fn inaccessible_nested_source_does_not_fall_through_to_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("music");
+        let child = parent.join("private");
+        std::fs::create_dir_all(&child).expect("child");
+        let sources = vec![
+            source("parent", &parent, "owner-1", "all", false),
+            source("child", &child, "owner-1", "owner", false),
+        ];
+        let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_none());
+    }
+
+    #[test]
+    fn read_only_matched_source_does_not_fall_through_to_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("music");
+        let child = parent.join("readonly");
+        std::fs::create_dir_all(&child).expect("child");
+        let sources = vec![
+            source("parent", &parent, "owner-1", "all", false),
+            source("child", &child, "owner-1", "all", true),
+        ];
+        let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_none());
+    }
 }
