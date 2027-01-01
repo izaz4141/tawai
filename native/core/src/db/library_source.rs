@@ -343,6 +343,50 @@ fn normalize_path_for_containment(path: &Path) -> PathBuf {
     resolved
 }
 
+pub async fn ensure_occupied_destination_writable(
+    pool: &DatabasePool,
+    destination: &Path,
+    user_id: &str,
+    role: &str,
+    master_key: &KeyBytes,
+) -> Result<()> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let destination_normalized = normalize_path_for_containment(destination);
+    let destination_canonical = std::fs::canonicalize(destination).ok();
+    let mut cataloguing_source_ids: Vec<String> = Vec::new();
+    for (source_id, _track_id, file_path) in super::library::all_track_source_keys(pool).await? {
+        let stored = Path::new(&file_path);
+        let matches = stored == destination
+            || normalize_path_for_containment(stored) == destination_normalized
+            || std::fs::canonicalize(stored)
+                .ok()
+                .is_some_and(|path| Some(path) == destination_canonical);
+        if matches && !cataloguing_source_ids.contains(&source_id) {
+            cataloguing_source_ids.push(source_id);
+        }
+    }
+    for source_id in cataloguing_source_ids {
+        let Some(source) = get_source_by_id(pool, &source_id, master_key).await? else {
+            continue;
+        };
+        if !can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+            || source.rules.read_only
+            || !source.rules.is_editable(&source.source_type)
+        {
+            anyhow::bail!(
+                "cannot replace file catalogued in library source '{}' without write access: {}",
+                source.name,
+                destination.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reject a move whose destination falls under a different configured source
 /// or outside every configured source root.
 pub async fn ensure_move_destination_in_source(

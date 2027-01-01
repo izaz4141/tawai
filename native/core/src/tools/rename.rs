@@ -347,6 +347,8 @@ pub(crate) fn destination_for(
 pub async fn move_file_into_source(
     pool: &DatabasePool,
     source: &LibrarySourceInfo,
+    user_id: &str,
+    role: &str,
     master_key: &KeyBytes,
     old_path: &Path,
     source_root: &str,
@@ -367,6 +369,10 @@ pub async fn move_file_into_source(
     if new_path == old_path {
         return Ok(new_path);
     }
+    crate::db::library_source::ensure_occupied_destination_writable(
+        pool, &new_path, user_id, role, master_key,
+    )
+    .await?;
     if let Some(parent) = new_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -451,15 +457,16 @@ async fn apply_rename_row(
     let source = crate::db::library_source::get_source_by_id(pool, &row.source_id, master_key)
         .await?
         .ok_or_else(|| anyhow::anyhow!("library source not found"))?;
-    let guard = crate::db::library_source::authorize_source_mutation(
+    let authorized = crate::db::library_source::authorize_source_mutation(
         pool,
         &source,
         user_id,
         master_key,
         crate::db::library_source::SourceAccessMode::Write,
     )
-    .await?
-    .into_guard();
+    .await?;
+    let role = authorized.role().to_string();
+    let guard = authorized.into_guard();
     let fresh = guard.source();
 
     let current = fetch_rename_track_by_id(pool, &row.track_id)
@@ -475,8 +482,18 @@ async fn apply_rename_row(
         .resolve(&fresh.urls, None, Some(current.file_path.as_str()))
         .await?;
     let tag = build_audio_tag(&current);
-    let new_path =
-        move_file_into_source(pool, fresh, master_key, path, &root, Some(pattern), &tag).await?;
+    let new_path = move_file_into_source(
+        pool,
+        fresh,
+        user_id,
+        &role,
+        master_key,
+        path,
+        &root,
+        Some(pattern),
+        &tag,
+    )
+    .await?;
     if let Err(e) = crate::db::library::set_track_file_path(
         pool,
         &current.track_id,

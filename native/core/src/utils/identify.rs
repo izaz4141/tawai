@@ -494,6 +494,8 @@ pub async fn apply_identification(
         move_file_into_source(
             pool,
             source,
+            user_id,
+            &role,
             master_key,
             &move_plan.local_path,
             &move_plan.source_root,
@@ -1326,6 +1328,89 @@ mod tests {
             outcome.new_file_path.as_deref(),
             Some(dest_root.join("fixed.wav").to_string_lossy().as_ref())
         );
+    }
+
+    #[tokio::test]
+    async fn download_apply_rejects_replacing_file_catalogued_in_inaccessible_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let downloads = tempfile::tempdir().expect("downloads dir");
+        let file = downloads.path().join("track.wav");
+        std::fs::write(&file, wav_bytes()).expect("write wav");
+        let dest_dir = tempfile::tempdir().expect("dest dir");
+        let dest_root = dest_dir.path().join("dest");
+        std::fs::create_dir_all(&dest_root).expect("create dest root");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-2', 'owner-2', 'x', 'x2', 'x2')",
+            )
+            .execute(p)
+            .await
+            .expect("insert second user");
+        }
+        let owner_source_id = library_source::add_source(
+            &pool,
+            "owner-2",
+            &[dest_root.to_string_lossy().to_string()],
+            "Owner",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add owner source");
+        let owner_source = library_source::get_source_by_id(&pool, &owner_source_id, &mk)
+            .await
+            .expect("lookup owner source")
+            .expect("owner source");
+        let dest = add_local_source(&pool, &dest_root, &mk).await;
+
+        let occupied = dest_root.join("fixed.wav");
+        let original = wav_bytes();
+        std::fs::write(&occupied, &original).expect("write occupied destination");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(
+                std::fs::canonicalize(&occupied)
+                    .expect("canonical destination")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .bind(&owner_source.id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let err = match apply_identification(
+            &pool,
+            "owner-1",
+            "user",
+            &download_params(&file, &dest.id),
+            &mk,
+            "fixed",
+            &reqwest::Client::new(),
+            Weak::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("replacement in inaccessible catalogued source must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("without write access"));
+        assert_eq!(std::fs::read(&occupied).expect("read original"), original);
+        assert!(file.exists());
     }
 
     #[test]

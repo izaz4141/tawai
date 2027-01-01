@@ -394,6 +394,14 @@ async fn commit_staged_download(
     }
     validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
         .await?;
+    library_source::ensure_occupied_destination_writable(
+        pool,
+        &resolved_final,
+        user_id,
+        role,
+        master_key,
+    )
+    .await?;
 
     move_staged_file(staged_path, &resolved_final).await?;
     Ok((guard, resolved_final))
@@ -1341,6 +1349,77 @@ mod tests {
         assert!(format!("{err:#}").contains("accessible editable library source"));
         assert!(!nested_root.exists());
         assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_replacing_file_catalogued_in_inaccessible_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let owner_source_id = add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "Owner",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add owner source");
+        let source = commit_test_source(&pool, &mk, &root).await;
+
+        let final_path = root.join("new").join("track.mp3");
+        std::fs::create_dir_all(final_path.parent().expect("parent")).expect("parent dir");
+        let original = b"original audio";
+        std::fs::write(&final_path, original).expect("write original");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(
+                std::fs::canonicalize(&final_path)
+                    .expect("canonical destination")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .bind(&owner_source_id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"replacement").expect("write staged");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("replacement in inaccessible catalogued source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("without write access"));
+        assert_eq!(std::fs::read(&final_path).expect("read original"), original);
         assert!(staged.exists());
     }
 

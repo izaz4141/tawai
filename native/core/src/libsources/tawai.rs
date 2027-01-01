@@ -367,6 +367,8 @@ pub async fn import_into_source(
         let final_path = crate::tools::rename::move_file_into_source(
             pool,
             &current_source,
+            user_id,
+            &current_role,
             master_key,
             &temp_path,
             root,
