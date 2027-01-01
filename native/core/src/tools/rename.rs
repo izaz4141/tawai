@@ -369,13 +369,13 @@ pub async fn move_file_into_source(
     if new_path == old_path {
         return Ok(new_path);
     }
-    crate::db::library_source::ensure_occupied_destination_writable(
-        pool, &new_path, user_id, role, master_key,
-    )
-    .await?;
     if let Some(parent) = new_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _occupied_guard = crate::db::library_source::ensure_occupied_destination_writable(
+        pool, &new_path, user_id, role, master_key,
+    )
+    .await?;
     std::fs::rename(old_path, &new_path)?;
     Ok(new_path)
 }

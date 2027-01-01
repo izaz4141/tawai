@@ -154,6 +154,8 @@ impl TrackDeleteTarget {
 
 static SOURCE_MUTATION_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static SOURCE_PERMISSION_LOCK: LazyLock<Arc<Mutex<()>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(())));
 
 fn source_mutation_lock(source_id: &str) -> Arc<Mutex<()>> {
     let mut locks = SOURCE_MUTATION_LOCKS
@@ -343,16 +345,25 @@ fn normalize_path_for_containment(path: &Path) -> PathBuf {
     resolved
 }
 
+pub struct OccupiedDestinationGuard {
+    _permission_guard: OwnedMutexGuard<()>,
+}
+
 pub async fn ensure_occupied_destination_writable(
     pool: &DatabasePool,
     destination: &Path,
     user_id: &str,
     role: &str,
     master_key: &KeyBytes,
-) -> Result<()> {
+) -> Result<OccupiedDestinationGuard> {
+    let permission_guard = SOURCE_PERMISSION_LOCK.clone().lock_owned().await;
     match std::fs::symlink_metadata(destination) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OccupiedDestinationGuard {
+                _permission_guard: permission_guard,
+            });
+        }
         Err(e) => return Err(e.into()),
     }
     let destination_normalized = normalize_path_for_containment(destination);
@@ -384,7 +395,9 @@ pub async fn ensure_occupied_destination_writable(
             );
         }
     }
-    Ok(())
+    Ok(OccupiedDestinationGuard {
+        _permission_guard: permission_guard,
+    })
 }
 
 /// Reject a move whose destination falls under a different configured source
@@ -644,6 +657,7 @@ pub async fn add_source(
 )]
 pub async fn remove_source(pool: &DatabasePool, source_id: &str) -> Result<bool> {
     let _guard = lock_source_mutation(source_id).await;
+    let _permission_guard = SOURCE_PERMISSION_LOCK.lock().await;
     match pool {
         DatabasePool::Sqlite(p) => super::library_source_sq::remove_source(p, source_id).await,
         DatabasePool::Postgres(p) => super::library_source_pg::remove_source(p, source_id).await,
@@ -900,6 +914,7 @@ pub async fn update_source(
     rules: &SourceRulesPatch,
 ) -> Result<UpdateSourceOutcome> {
     let _guard = lock_source_mutation(source_id).await;
+    let _permission_guard = SOURCE_PERMISSION_LOCK.lock().await;
     match pool {
         DatabasePool::Sqlite(p) => {
             super::library_source_sq::update_source(
@@ -1500,6 +1515,82 @@ mod tests {
         )
         .await
         .expect("second equal-specificity source accepted");
+    }
+
+    #[tokio::test]
+    async fn occupied_destination_guard_blocks_source_permission_updates() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let file = root.join("track.flac");
+        std::fs::write(&file, b"original").expect("write file");
+        let source_id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Library",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        let source = get_source_by_id(&pool, &source_id, &mk)
+            .await
+            .expect("lookup source")
+            .expect("source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(
+                std::fs::canonicalize(&file)
+                    .expect("canonical file")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .bind(&source_id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let guard = ensure_occupied_destination_writable(&pool, &file, "owner-1", "user", &mk)
+            .await
+            .expect("destination authorized");
+        let patch = SourceRulesPatch {
+            read_only: Some(true),
+            ..Default::default()
+        };
+        let mut update = Box::pin(update_source(
+            &pool,
+            &source_id,
+            &source.owner_id,
+            &source.created_at,
+            None,
+            None,
+            &patch,
+        ));
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut update).await;
+        assert!(
+            blocked.is_err(),
+            "update must wait for the permission guard"
+        );
+        drop(guard);
+        let outcome = update.await.expect("update after guard release");
+        assert_eq!(outcome, UpdateSourceOutcome::Updated);
     }
 
     #[test]

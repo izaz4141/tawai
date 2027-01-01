@@ -394,7 +394,7 @@ async fn commit_staged_download(
     }
     validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
         .await?;
-    library_source::ensure_occupied_destination_writable(
+    let _occupied_guard = library_source::ensure_occupied_destination_writable(
         pool,
         &resolved_final,
         user_id,
