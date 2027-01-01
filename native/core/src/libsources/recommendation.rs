@@ -297,16 +297,26 @@ fn path_in_source(source: &LibrarySourceInfo, path: &Path) -> bool {
     })
 }
 
+async fn replace_from_copy(staged: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = tempfile::Builder::new()
+        .prefix(".tawai-recommendation-copy-")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    tokio::fs::copy(staged, &temp_path).await?;
+    tokio::fs::rename(&temp_path, dest).await?;
+    Ok(())
+}
+
 async fn move_staged_file(staged: &Path, dest: &Path) -> Result<()> {
     match tokio::fs::rename(staged, dest).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            if let Err(e) = tokio::fs::copy(staged, dest).await {
-                let _ = tokio::fs::remove_file(dest).await;
-                return Err(e.into());
-            }
+            replace_from_copy(staged, dest).await?;
             if let Err(e) = tokio::fs::remove_file(staged).await {
-                let _ = tokio::fs::remove_file(dest).await;
                 return Err(e.into());
             }
             Ok(())
@@ -950,6 +960,49 @@ mod tests {
         )
         .expect("install key");
         slot.bytes().expect("key bytes")
+    }
+
+    #[tokio::test]
+    async fn replace_from_copy_preserves_destination_on_copy_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dest = dir.path().join("track.mp3");
+        std::fs::write(&dest, b"existing").expect("write destination");
+        let missing = dir.path().join("missing.mp3");
+
+        replace_from_copy(&missing, &dest)
+            .await
+            .expect_err("missing staged file must fail");
+
+        assert_eq!(std::fs::read(&dest).expect("read destination"), b"existing");
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect entries");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replace_from_copy_replaces_destination_only_after_copy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let staged = dir.path().join("staged.mp3");
+        let dest = dir.path().join("track.mp3");
+        std::fs::write(&staged, b"replacement").expect("write staged");
+        std::fs::write(&dest, b"existing").expect("write destination");
+
+        replace_from_copy(&staged, &dest)
+            .await
+            .expect("replace destination");
+
+        assert_eq!(
+            std::fs::read(&dest).expect("read destination"),
+            b"replacement"
+        );
+        assert!(staged.exists());
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect entries");
+        assert_eq!(entries.len(), 2);
     }
 
     fn source(

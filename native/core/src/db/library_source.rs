@@ -356,26 +356,42 @@ pub async fn ensure_occupied_destination_writable(
     role: &str,
     master_key: &KeyBytes,
 ) -> Result<OccupiedDestinationGuard> {
+    ensure_catalogued_paths_writable(pool, &[destination], user_id, role, master_key).await
+}
+
+pub async fn ensure_catalogued_paths_writable(
+    pool: &DatabasePool,
+    paths: &[&Path],
+    user_id: &str,
+    role: &str,
+    master_key: &KeyBytes,
+) -> Result<OccupiedDestinationGuard> {
     let permission_guard = SOURCE_PERMISSION_LOCK.clone().lock_owned().await;
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(OccupiedDestinationGuard {
-                _permission_guard: permission_guard,
-            });
+    let mut targets: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => return Err(e.into()),
+        targets.push((
+            path.to_path_buf(),
+            normalize_path_for_containment(path),
+            std::fs::canonicalize(path).ok(),
+        ));
     }
-    let destination_normalized = normalize_path_for_containment(destination);
-    let destination_canonical = std::fs::canonicalize(destination).ok();
     let mut cataloguing_source_ids: Vec<String> = Vec::new();
     for (source_id, _track_id, file_path) in super::library::all_track_source_keys(pool).await? {
         let stored = Path::new(&file_path);
-        let matches = stored == destination
-            || normalize_path_for_containment(stored) == destination_normalized
-            || std::fs::canonicalize(stored)
-                .ok()
-                .is_some_and(|path| Some(path) == destination_canonical);
+        let stored_normalized = normalize_path_for_containment(stored);
+        let stored_canonical = std::fs::canonicalize(stored).ok();
+        let matches = targets.iter().any(|(path, normalized, canonical)| {
+            stored == path
+                || stored_normalized == *normalized
+                || stored_canonical
+                    .as_ref()
+                    .is_some_and(|stored| Some(stored) == canonical.as_ref())
+        });
         if matches && !cataloguing_source_ids.contains(&source_id) {
             cataloguing_source_ids.push(source_id);
         }
@@ -388,10 +404,15 @@ pub async fn ensure_occupied_destination_writable(
             || source.rules.read_only
             || !source.rules.is_editable(&source.source_type)
         {
+            let joined = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             anyhow::bail!(
                 "cannot replace file catalogued in library source '{}' without write access: {}",
                 source.name,
-                destination.display()
+                joined
             );
         }
     }
@@ -1591,6 +1612,69 @@ mod tests {
         drop(guard);
         let outcome = update.await.expect("update after guard release");
         assert_eq!(outcome, UpdateSourceOutcome::Updated);
+    }
+
+    #[tokio::test]
+    async fn catalogued_paths_guard_blocks_read_only_original_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let old_path = root.join("old.flac");
+        let new_path = root.join("new.flac");
+        std::fs::write(&old_path, b"original").expect("write file");
+        let mut rules = SourceRules::defaults_for("local");
+        rules.read_only = true;
+        let source_id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Read-only",
+            "local",
+            "all",
+            &rules,
+            &mk,
+        )
+        .await
+        .expect("add source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(
+                std::fs::canonicalize(&old_path)
+                    .expect("canonical file")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .bind(&source_id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let err = match ensure_catalogued_paths_writable(
+            &pool,
+            &[&old_path, &new_path],
+            "owner-1",
+            "user",
+            &mk,
+        )
+        .await
+        {
+            Ok(_) => panic!("read-only source cataloguing old path must block move"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("without write access"));
     }
 
     #[test]
