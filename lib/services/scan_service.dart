@@ -36,14 +36,33 @@ class ScanService {
     List<String> urls,
     String name, {
     String sourceType = 'local',
+    String accessRule = 'all',
+    SourceRulesPatchInfo? rules,
   }) async {
     final result = await BridgeService.instance.addLibrarySource(
       _userId,
       urls,
       name,
       sourceType,
+      accessRule: accessRule,
+      rules: rules,
     );
     return result.success;
+  }
+
+  Future<bool> updateSource(
+    String sourceId, {
+    String? name,
+    String? accessRule,
+    SourceRulesPatchInfo? rules,
+  }) async {
+    return BridgeService.instance.updateLibrarySource(
+      _userId,
+      sourceId,
+      name: name,
+      accessRule: accessRule,
+      rules: rules,
+    );
   }
 
   Future<bool> removeSource(String sourceId) async {

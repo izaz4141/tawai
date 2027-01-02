@@ -1,13 +1,25 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
+use serde::Deserialize;
 use tawai_core::db::library;
 
 use crate::utils::server::SharedState;
+
+#[derive(Deserialize)]
+pub struct DeleteTrackQuery {
+    source_id: Option<String>,
+    /// Whether to forward the deletion to remote servers. False prevents
+    /// another forwarding hop without suppressing local media deletion.
+    propagate: Option<bool>,
+    expected_added_at: Option<String>,
+    expected_file_path: Option<String>,
+    expected_file_hash: Option<String>,
+}
 
 #[utoipa::path(
     delete,
@@ -21,6 +33,7 @@ use crate::utils::server::SharedState;
         (status = 200, description = "Track deleted"),
         (status = 403, description = "Forbidden: user cannot access the track's source"),
         (status = 404, description = "Track not found"),
+        (status = 409, description = "Track no longer belongs to the expected source"),
         (status = 500, description = "Deletion failed")
     )
 )]
@@ -28,6 +41,7 @@ pub async fn handle_delete_track(
     State(state): State<SharedState>,
     Extension(user_id): Extension<String>,
     Path(id): Path<String>,
+    Query(query): Query<DeleteTrackQuery>,
 ) -> impl IntoResponse {
     let db = state.context.db().await;
     let client = state.context.client().clone();
@@ -35,11 +49,26 @@ pub async fn handle_delete_track(
         Ok(key) => key,
         Err(status) => return status.into_response(),
     };
-    match library::delete_track(
+    let expected_instance = query
+        .expected_added_at
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|added_at| library::ExpectedTrackInstance {
+            file_path: query.expected_file_path.clone().unwrap_or_default(),
+            file_hash: query
+                .expected_file_hash
+                .clone()
+                .filter(|value| !value.is_empty()),
+            added_at: added_at.to_string(),
+        });
+    match library::delete_track_expecting_instance(
         db.pool(),
         &client,
         &user_id,
         &id,
+        query.source_id.as_deref(),
+        expected_instance.as_ref(),
+        query.propagate.unwrap_or(true),
         &mk,
         Arc::downgrade(&state.context),
     )
@@ -48,15 +77,7 @@ pub async fn handle_delete_track(
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => {
             tawai_core::utils::logger::error(&format!("delete track failed: {}", e));
-            let message = e.to_string();
-            let status = if message.contains("not found") || message.contains("has no source") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("does not have access") {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+            nadeko_server::error::ApiError::from(e).into_response()
         }
     }
 }

@@ -8,7 +8,6 @@ pub mod metrics;
 pub mod paths;
 pub mod playback;
 pub mod romajize;
-pub mod settings;
 pub mod tagging;
 pub mod types;
 

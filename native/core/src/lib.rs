@@ -3,6 +3,7 @@ pub mod audio;
 pub mod db;
 pub mod dclient;
 pub mod discovery;
+pub mod error;
 pub mod libsources;
 pub mod metadata;
 pub mod signals;

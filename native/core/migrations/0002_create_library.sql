@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS library_sources (
     last_sync_at TEXT,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     access_rule TEXT NOT NULL DEFAULT 'all',
+    rules TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -72,6 +73,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     added_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE INDEX IF NOT EXISTS idx_tracks_file_path ON tracks(file_path);
 
 CREATE TABLE IF NOT EXISTS genres (
     id TEXT PRIMARY KEY,

@@ -2,6 +2,9 @@ use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::db::library_source::{TrackDeleteInstance, TrackDeleteTarget, UpdateSourceOutcome};
+use crate::error::{AppError, CODE_DUPLICATE_SOURCE};
+use crate::libsources::rule::{SourceRules, SourceRulesPatch};
 use crate::signals::library::LibrarySourceInfo;
 use nadeko_core::master_key::KeyBytes;
 
@@ -15,12 +18,6 @@ fn encrypt_urls(urls: &[String], master_key: &KeyBytes) -> Vec<String> {
         .collect()
 }
 
-fn decrypt_urls(urls: Vec<String>, master_key: &KeyBytes) -> Vec<String> {
-    urls.into_iter()
-        .map(|u| crate::libsources::tawai::decrypt_url(&u, master_key))
-        .collect()
-}
-
 pub async fn add_source(
     pool: &PgPool,
     user_id: &str,
@@ -28,9 +25,10 @@ pub async fn add_source(
     name: &str,
     source_type: &str,
     access_rule: &str,
+    rules: &SourceRules,
     master_key: &KeyBytes,
     explicit_id: Option<&str>,
-) -> std::result::Result<String, crate::db::library_source::AddSourceError> {
+) -> std::result::Result<String, AppError> {
     let urls = encrypt_urls(urls, master_key);
     let existing: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, urls FROM library_sources WHERE owner_id = $1 AND source_type = $2",
@@ -38,13 +36,15 @@ pub async fn add_source(
     .bind(user_id)
     .bind(source_type)
     .fetch_all(pool)
-    .await?;
+    .await
+    .map_err(crate::error::internal)?;
     for (existing_id, existing_urls_json) in existing {
         let existing_urls = parse_urls(&existing_urls_json);
         if urls.iter().any(|u| existing_urls.contains(u)) {
-            return Err(crate::db::library_source::AddSourceError::Duplicate {
-                source_id: existing_id,
-            });
+            return Err(AppError::conflict(format!(
+                "duplicate source (already exists: {existing_id})"
+            ))
+            .with_code(CODE_DUPLICATE_SOURCE));
         }
     }
 
@@ -56,19 +56,22 @@ pub async fn add_source(
                 sqlx::query_scalar("SELECT id FROM library_sources WHERE id = $1")
                     .bind(explicit_id)
                     .fetch_optional(pool)
-                    .await?;
+                    .await
+                    .map_err(crate::error::internal)?;
             if let Some(existing_id) = taken {
-                return Err(crate::db::library_source::AddSourceError::Duplicate {
-                    source_id: existing_id,
-                });
+                return Err(AppError::conflict(format!(
+                    "duplicate source (already exists: {existing_id})"
+                ))
+                .with_code(CODE_DUPLICATE_SOURCE));
             }
             explicit_id.to_string()
         }
         None => Uuid::new_v4().to_string(),
     };
     let urls_json = serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string());
+    let rules_json = rules.to_json();
     sqlx::query(
-        "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())",
+        "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())",
     )
     .bind(&id)
     .bind(source_type)
@@ -76,8 +79,10 @@ pub async fn add_source(
     .bind(name)
     .bind(user_id)
     .bind(access_rule)
+    .bind(&rules_json)
     .execute(pool)
-    .await?;
+    .await
+    .map_err(crate::error::internal)?;
     Ok(id)
 }
 
@@ -136,9 +141,9 @@ pub async fn list_all_sources(
     pool: &PgPool,
     master_key: &KeyBytes,
 ) -> Result<Vec<LibrarySourceInfo>> {
-    let rows = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String)>(
+    let rows = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String, String)>(
         &format!(
-            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {} FROM library_sources ORDER BY created_at",
+            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {}, rules FROM library_sources ORDER BY created_at",
             super::ts_utc("last_sync_at"),
             super::ts_utc("created_at"),
             super::ts_utc("updated_at"),
@@ -149,31 +154,7 @@ pub async fn list_all_sources(
 
     Ok(rows
         .into_iter()
-        .map(
-            |(
-                id,
-                source_type,
-                urls_json,
-                name,
-                owner_id,
-                access_rule,
-                last_sync_at,
-                created_at,
-                updated_at,
-            )| {
-                LibrarySourceInfo {
-                    id,
-                    source_type,
-                    urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                    name,
-                    last_sync_at,
-                    owner_id,
-                    access_rule,
-                    created_at,
-                    updated_at,
-                }
-            },
-        )
+        .map(|row| super::library_source::library_source_from_row(row, master_key))
         .collect())
 }
 
@@ -182,9 +163,9 @@ pub async fn get_source_by_id(
     source_id: &str,
     master_key: &KeyBytes,
 ) -> Result<Option<LibrarySourceInfo>> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String)>(
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String, String)>(
         &format!(
-            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {} FROM library_sources WHERE id = $1",
+            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {}, rules FROM library_sources WHERE id = $1",
             super::ts_utc("last_sync_at"),
             super::ts_utc("created_at"),
             super::ts_utc("updated_at"),
@@ -193,51 +174,7 @@ pub async fn get_source_by_id(
     .bind(source_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-        )| {
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
-}
-
-pub async fn get_source_by_track_id(
-    pool: &PgPool,
-    track_id: &str,
-    master_key: &KeyBytes,
-) -> Result<Option<(String, String)>> {
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT ls.source_type, ls.urls FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
-    )
-    .bind(track_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(source_type, urls_json)| {
-        let urls = decrypt_urls(parse_urls(&urls_json), master_key);
-        (
-            source_type,
-            serde_json::to_string(&urls).unwrap_or(urls_json),
-        )
-    }))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
 pub async fn get_source_info_by_track_id(
@@ -245,9 +182,9 @@ pub async fn get_source_info_by_track_id(
     track_id: &str,
     master_key: &KeyBytes,
 ) -> Result<Option<LibrarySourceInfo>> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String)>(
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String, String)>(
         &format!(
-            "SELECT ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, {}, {}, {} FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
+            "SELECT ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, {}, {}, {}, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
             super::ts_utc("ls.last_sync_at"),
             super::ts_utc("ls.created_at"),
             super::ts_utc("ls.updated_at"),
@@ -256,41 +193,63 @@ pub async fn get_source_info_by_track_id(
     .bind(track_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-        )| {
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
-pub async fn get_urls_for_scan(pool: &PgPool, master_key: &KeyBytes) -> Result<Vec<String>> {
-    let rows = sqlx::query_scalar::<_, String>("SELECT urls FROM library_sources")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows
-        .iter()
-        .flat_map(|json| decrypt_urls(parse_urls(json), master_key))
-        .collect())
+pub async fn get_track_delete_target(
+    pool: &PgPool,
+    track_id: &str,
+    master_key: &KeyBytes,
+) -> Result<Option<TrackDeleteTarget>> {
+    let row = sqlx::query_as::<_, (String, Option<String>, String, String, String, String, String, String, String, Option<String>, String, String, String)>(
+        &format!(
+            "SELECT t.file_path, t.file_hash, {}, ls.id, ls.source_type, ls.urls, ls.name, ls.owner_id, ls.access_rule, {}, {}, {}, ls.rules FROM tracks t JOIN library_sources ls ON t.source_id = ls.id WHERE t.id = $1",
+            super::ts_utc("t.added_at"),
+            super::ts_utc("ls.last_sync_at"),
+            super::ts_utc("ls.created_at"),
+            super::ts_utc("ls.updated_at"),
+        ),
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| super::library_source::track_delete_target_from_row(row, master_key)))
+}
+
+pub async fn get_track_delete_instance(
+    pool: &PgPool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<Option<TrackDeleteInstance>> {
+    let row = sqlx::query_as::<_, (String, Option<String>, String)>(&format!(
+        "SELECT t.file_path, t.file_hash, {} FROM tracks t WHERE t.id = $1 AND t.source_id = $2",
+        super::ts_utc("t.added_at"),
+    ))
+    .bind(track_id)
+    .bind(source_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(
+        row.map(|(file_path, file_hash, added_at)| TrackDeleteInstance {
+            file_path,
+            file_hash,
+            added_at,
+        }),
+    )
+}
+
+pub async fn track_belongs_to_source(
+    pool: &PgPool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<bool> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = $1 AND source_id = $2")
+            .bind(track_id)
+            .bind(source_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(count > 0)
 }
 
 pub async fn get_source_by_url_and_owner(
@@ -300,9 +259,9 @@ pub async fn get_source_by_url_and_owner(
     owner_id: &str,
     master_key: &KeyBytes,
 ) -> Result<Option<LibrarySourceInfo>> {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String)>(
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, String, String, String)>(
         &format!(
-            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {} FROM library_sources WHERE source_type = $1 AND urls::jsonb ? $2 AND owner_id = $3",
+            "SELECT id, source_type, urls, name, owner_id, access_rule, {}, {}, {}, rules FROM library_sources WHERE source_type = $1 AND urls::jsonb ? $2 AND owner_id = $3",
             super::ts_utc("last_sync_at"),
             super::ts_utc("created_at"),
             super::ts_utc("updated_at"),
@@ -313,31 +272,7 @@ pub async fn get_source_by_url_and_owner(
     .bind(owner_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(
-        |(
-            id,
-            source_type,
-            urls_json,
-            name,
-            owner_id,
-            access_rule,
-            last_sync_at,
-            created_at,
-            updated_at,
-        )| {
-            LibrarySourceInfo {
-                id,
-                source_type,
-                urls: decrypt_urls(parse_urls(&urls_json), master_key),
-                name,
-                last_sync_at,
-                owner_id,
-                access_rule,
-                created_at,
-                updated_at,
-            }
-        },
-    ))
+    Ok(row.map(|row| super::library_source::library_source_from_row(row, master_key)))
 }
 
 pub async fn upsert_source(
@@ -349,9 +284,10 @@ pub async fn upsert_source(
 ) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     let urls_json = serde_json::to_string(urls).unwrap_or_else(|_| "[]".to_string());
+    let rules_json = SourceRules::defaults_for(source_type).to_json();
     let result: String = sqlx::query_scalar(
-        "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, created_at, updated_at, last_sync_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW())
+        "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules, created_at, updated_at, last_sync_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW(), NOW())
          ON CONFLICT (source_type, owner_id)
          WHERE source_type LIKE 'recommendation:%'
          DO UPDATE SET urls = EXCLUDED.urls, name = EXCLUDED.name, updated_at = NOW(), last_sync_at = NOW()
@@ -363,9 +299,61 @@ pub async fn upsert_source(
     .bind(name)
     .bind(owner_id)
     .bind("all")
+    .bind(&rules_json)
     .fetch_one(pool)
     .await?;
     Ok(result)
+}
+
+pub async fn update_source(
+    pool: &PgPool,
+    source_id: &str,
+    expected_owner_id: &str,
+    expected_created_at: &str,
+    name: Option<&str>,
+    access_rule: Option<&str>,
+    rules: &SourceRulesPatch,
+) -> Result<UpdateSourceOutcome> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        &format!(
+            "SELECT source_type, name, owner_id, access_rule, {}, rules FROM library_sources WHERE id = $1 FOR UPDATE",
+            super::ts_utc("created_at"),
+        ),
+    )
+    .bind(source_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((source_type, current_name, owner_id, current_access_rule, created_at, rules_json)) =
+        row
+    else {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::NotFound);
+    };
+    if owner_id != expected_owner_id || created_at != expected_created_at {
+        tx.rollback().await?;
+        return Ok(UpdateSourceOutcome::Conflict);
+    }
+    let current_rules = SourceRules::parse_for(&source_type, &rules_json);
+    let next_rules = rules.clone().apply(&current_rules);
+    let next_name = name.unwrap_or(&current_name);
+    let next_access_rule = access_rule.unwrap_or(&current_access_rule);
+    let rows = sqlx::query(
+        "UPDATE library_sources SET name = $1, access_rule = $2, rules = $3, updated_at = NOW() WHERE id = $4",
+    )
+    .bind(next_name)
+    .bind(next_access_rule)
+    .bind(next_rules.to_json())
+    .bind(source_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(if rows > 0 {
+        UpdateSourceOutcome::Updated
+    } else {
+        UpdateSourceOutcome::NotFound
+    })
 }
 
 pub async fn touch_source_sync_at(pool: &PgPool, source_id: &str) -> Result<()> {

@@ -4,9 +4,10 @@ use anyhow::Result;
 
 use crate::audio::tags;
 use crate::db::database::DatabasePool;
-use crate::db::library;
+use crate::db::{library, library_source};
 use crate::signals::tools::{RomajizeLyricsRequest, RomajizeLyricsResponse, WriteLyricsResult};
 use crate::utils::romajize;
+use nadeko_core::master_key::KeyBytes;
 
 fn is_valid_lrc_timestamp(s: &str) -> bool {
     let s = s.trim();
@@ -102,10 +103,16 @@ pub async fn write_track_lyrics(
     pool: &DatabasePool,
     track_id: &str,
     lyrics: &str,
+    master_key: &KeyBytes,
 ) -> Result<WriteLyricsResult> {
     let track = library::lookup_track(pool, track_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Track not found: {}", track_id))?;
+
+    let source = library_source::get_source_info_by_track_id(pool, track_id, master_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Track source not found: {}", track_id))?;
+    let _mutation_guard = library_source::guard_source_mutation(pool, &source, master_key).await?;
 
     let path = Path::new(&track.file_path);
 

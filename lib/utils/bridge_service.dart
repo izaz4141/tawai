@@ -656,16 +656,26 @@ class BridgeService {
     String userId,
     List<String> urls,
     String name,
-    String sourceType,
-  ) async {
+    String sourceType, {
+    String accessRule = 'all',
+    SourceRulesPatchInfo? rules,
+  }) async {
     if (_isRemote) {
-      return APIService.instance.addLibrarySource(urls, name, sourceType);
+      return APIService.instance.addLibrarySource(
+        urls,
+        name,
+        sourceType,
+        accessRule: accessRule,
+        rules: rules,
+      );
     }
     return RinfService.instance.addLibrarySource(
       userId,
       urls,
       name,
       sourceType,
+      accessRule: accessRule,
+      rules: rules,
     );
   }
 
@@ -674,6 +684,30 @@ class BridgeService {
       return APIService.instance.removeLibrarySource(sourceId);
     }
     return RinfService.instance.removeLibrarySource(userId, sourceId);
+  }
+
+  Future<bool> updateLibrarySource(
+    String userId,
+    String sourceId, {
+    String? name,
+    String? accessRule,
+    SourceRulesPatchInfo? rules,
+  }) async {
+    if (_isRemote) {
+      return APIService.instance.updateLibrarySource(
+        sourceId,
+        name: name,
+        accessRule: accessRule,
+        rules: rules,
+      );
+    }
+    return RinfService.instance.updateLibrarySource(
+      userId,
+      sourceId,
+      name: name,
+      accessRule: accessRule,
+      rules: rules,
+    );
   }
 
   Future<

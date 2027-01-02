@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Seek, Write};
 
 use anyhow::{Context, Result};
@@ -12,7 +12,6 @@ use crate::audio::scan::{LogSender, stream_log};
 use crate::audio::tags::{self, AudioTag};
 use crate::libsources::ParsedTrack;
 use crate::signals::discovery::JellyfinLibraryInfo;
-use crate::utils::logger;
 
 const TICK_RATE: f64 = 10_000_000.0;
 const DEVICE_INFO: &str =
@@ -130,49 +129,6 @@ impl JellyfinParser {
             .collect())
     }
 
-    /// Expensive: download + parse only the audio items whose
-    /// `jellyfin://{id}` path is in `paths`.
-    pub async fn scan_paths(&self, url: &str, paths: &[String]) -> Result<Vec<ParsedTrack>> {
-        let (base_url, token, user_id, library_id) = self.get_or_authenticate(url).await?;
-        let items = self
-            .list_audio_items(&base_url, &user_id, &token, library_id.as_deref())
-            .await?;
-
-        let wanted: HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
-        let items: Vec<ItemDto> = items
-            .into_iter()
-            .filter(|i| wanted.contains(format!("jellyfin://{}", i.id).as_str()))
-            .collect();
-
-        let tracks = futures::stream::iter(items)
-            .map(|item| async {
-                let result = self.download_and_extract(&item.id, &base_url, &token).await;
-                (item, result)
-            })
-            .buffer_unordered(5)
-            .filter_map(|(item, result)| {
-                let base = base_url.clone();
-                async move {
-                    match result {
-                        Ok((hash, tag, dur, sr, br, fsize)) => {
-                            Some(build_track(item, tag, hash, dur, sr, br, fsize))
-                        }
-                        Err(e) => {
-                            logger::warn(&format!(
-                                "Failed to download/extract Jellyfin item {} ({}), fallback to API metadata: {}",
-                                item.id, item.name, e
-                            ));
-                            Some(map_item_to_track(item, &base))
-                        }
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
-            .await;
-
-        Ok(tracks)
-    }
-
     pub async fn scan_file(
         &self,
         url: &str,
@@ -214,7 +170,7 @@ impl JellyfinParser {
     }
 
     /// Deletes the item from the Jellyfin server (`DELETE /Items/{id}`).
-    /// Only mirrors the delete when `mirror_remote` is set: user-initiated
+    /// Only propagates the delete when `propagate_remote` is set: user-initiated
     /// deletes pass `true`, while scan-time duplicate cleanup passes `false`
     /// so a scan can never remove items from the shared Jellyfin library.
     pub async fn delete(
@@ -241,11 +197,11 @@ impl JellyfinParser {
             .send()
             .await?;
 
-        if resp.status().is_success() {
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
 
-        let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         anyhow::bail!("Jellyfin delete failed with status {}: {}", status, text);
     }
@@ -468,26 +424,6 @@ impl JellyfinParser {
         } else {
             Ok(None)
         }
-    }
-}
-
-fn build_track(
-    item: ItemDto,
-    tag: AudioTag,
-    file_hash: String,
-    duration_secs: f64,
-    sample_rate: Option<u32>,
-    bitrate: Option<u32>,
-    file_size: u64,
-) -> ParsedTrack {
-    ParsedTrack {
-        tag,
-        file_path: format!("jellyfin://{}", item.id),
-        file_hash: Some(file_hash),
-        duration_secs,
-        sample_rate,
-        bitrate,
-        file_size,
     }
 }
 

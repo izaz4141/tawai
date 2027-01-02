@@ -5,8 +5,9 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use axum_extra::extract::CookieJar;
 use nadeko_server::auth::create_jwt_response;
+use nadeko_server::error::status_code;
 use tawai_core::signals::account::UpdateAccountRequest;
-use tawai_core::utils::account::{AccountError, update_user};
+use tawai_core::utils::account::update_user;
 
 #[utoipa::path(
     post,
@@ -47,17 +48,10 @@ pub async fn handle_update_account(
             (StatusCode::OK, jar, axum::Json(response)).into_response()
         }
         Err(e) => {
-            let status = match e.downcast_ref::<AccountError>() {
-                Some(AccountError::Unauthorized) => StatusCode::UNAUTHORIZED,
-                Some(AccountError::Forbidden) => StatusCode::FORBIDDEN,
-                Some(AccountError::NotFound) => StatusCode::NOT_FOUND,
-                Some(AccountError::Conflict) => StatusCode::CONFLICT,
-                Some(AccountError::BadRequest) => StatusCode::BAD_REQUEST,
-                _ => {
-                    tawai_core::utils::logger::error(&format!("update account failed: {}", e));
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            };
+            let status = status_code(e.kind());
+            if status.is_server_error() {
+                tawai_core::utils::logger::error(&format!("update account failed: {}", e));
+            }
             (status,).into_response()
         }
     }

@@ -68,6 +68,10 @@ pub async fn handle_batch_rename_apply(
     Json(body): Json<BatchRenameApplyRequest>,
 ) -> impl IntoResponse {
     let db = state.context.db().await;
+    let mk = match state.master_key() {
+        Ok(key) => key,
+        Err(status) => return status.into_response(),
+    };
     // The apply always renames with the global naming pattern: a
     // client-supplied pattern is only an override for the preview, and the
     // request carries no pattern field at all — a client snapshot can never
@@ -79,6 +83,7 @@ pub async fn handle_batch_rename_apply(
         &body.track_ids,
         &pattern,
         &user_id,
+        &mk,
     )
     .await
     {
@@ -86,12 +91,14 @@ pub async fn handle_batch_rename_apply(
             id: body.id,
             results,
             error: None,
-        }),
+        })
+        .into_response(),
         Err(e) => Json(BatchRenameApplyResponse {
             id: body.id,
             results: vec![],
             error: Some(e.to_string()),
-        }),
+        })
+        .into_response(),
     }
 }
 

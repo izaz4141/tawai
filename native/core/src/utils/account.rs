@@ -6,40 +6,9 @@ use crate::signals::account::{
     GetUserByIdResponse, GetUserByUsernameResponse, UpdateAccountRequest, UpdateAccountResponse,
     UserListItem,
 };
+use nadeko_core::error::AppError;
 use nadeko_core::master_key::KeyBytes;
 use nadeko_core::{helper, security};
-
-#[derive(Debug)]
-pub enum AccountError {
-    Unauthorized,
-    Forbidden,
-    NotFound,
-    Conflict,
-    BadRequest,
-    Internal(anyhow::Error),
-}
-
-impl std::fmt::Display for AccountError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unauthorized => write!(f, "Invalid authorizer for account operation"),
-            Self::Forbidden => write!(f, "Not authorized to edit this account"),
-            Self::NotFound => write!(f, "Target user not found"),
-            Self::Conflict => write!(f, "Username already taken"),
-            Self::BadRequest => write!(f, "Invalid account operation"),
-            Self::Internal(e) => write!(f, "Internal error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for AccountError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Internal(e) => Some(e.as_ref()),
-            _ => None,
-        }
-    }
-}
 
 pub fn sanitize_role(role: Option<&str>) -> &'static str {
     match role {
@@ -129,21 +98,23 @@ pub async fn create_user(
     db: &DatabaseManager,
     mk: &KeyBytes,
     req: &CreateAccountRequest,
-) -> Result<CreateAccountResponse> {
+) -> Result<CreateAccountResponse, AppError> {
     let username = req.username.trim();
     if username.is_empty() {
-        return Err(anyhow::Error::new(AccountError::BadRequest));
+        return Err(AppError::bad_request("Invalid account operation"));
     }
 
     if !is_admin(db, mk, &req.admin_username, &req.admin_password).await? {
-        return Err(anyhow::Error::new(AccountError::Unauthorized));
+        return Err(AppError::unauthorized(
+            "Invalid authorizer for account operation",
+        ));
     }
 
     if account::get_user_by_username(db.pool(), &req.username, mk)
         .await
         .is_ok()
     {
-        return Err(anyhow::Error::new(AccountError::Conflict));
+        return Err(AppError::conflict("Username already taken"));
     }
 
     let api_key = uuid::Uuid::new_v4().to_string();
@@ -161,8 +132,7 @@ pub async fn create_user(
         &api_key_hash,
         role,
     )
-    .await
-    .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+    .await?;
 
     Ok(CreateAccountResponse {
         id: req.id.clone(),
@@ -179,29 +149,29 @@ pub async fn delete_user(
     db: &DatabaseManager,
     mk: &KeyBytes,
     req: &DeleteAccountRequest,
-) -> Result<DeleteAccountResponse> {
+) -> Result<DeleteAccountResponse, AppError> {
     if !is_admin(db, mk, &req.admin_username, &req.admin_password).await? {
-        return Err(anyhow::Error::new(AccountError::Unauthorized));
+        return Err(AppError::unauthorized(
+            "Invalid authorizer for account operation",
+        ));
     }
 
     let target = account::get_user_by_username(db.pool(), &req.target_username, mk)
         .await
-        .map_err(|_| anyhow::Error::new(AccountError::NotFound))?;
+        .map_err(|_| AppError::not_found("Target user not found"))?;
 
     if target.role == "admin" {
         let users = account::get_all_users(db.pool()).await.unwrap_or_default();
         let admin_count = users.iter().filter(|u| u.role == "admin").count();
         if admin_count <= 1 {
-            return Err(anyhow::Error::new(AccountError::BadRequest));
+            return Err(AppError::bad_request("Invalid account operation"));
         }
     }
 
-    let deleted = account::delete_user(db.pool(), &target.id)
-        .await
-        .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+    let deleted = account::delete_user(db.pool(), &target.id).await?;
 
     if !deleted {
-        return Err(anyhow::Error::new(AccountError::NotFound));
+        return Err(AppError::not_found("Target user not found"));
     }
 
     Ok(DeleteAccountResponse {
@@ -215,63 +185,56 @@ pub async fn update_user(
     db: &DatabaseManager,
     mk: &KeyBytes,
     req: &UpdateAccountRequest,
-) -> Result<UpdateAccountResponse> {
+) -> Result<UpdateAccountResponse, AppError> {
     let authorizer = account::get_user_by_id(db.pool(), &req.operator_user_id, mk)
         .await
-        .map_err(|_| anyhow::Error::new(AccountError::Unauthorized))?;
+        .map_err(|_| AppError::unauthorized("Invalid authorizer for account operation"))?;
 
     if !security::validate_password(&authorizer.password_hash, &req.operator_password)
         .unwrap_or(false)
     {
-        return Err(anyhow::Error::new(AccountError::Unauthorized));
+        return Err(AppError::unauthorized(
+            "Invalid authorizer for account operation",
+        ));
     }
 
     if authorizer.role != "admin" && req.operator_user_id != req.target_user_id {
-        return Err(anyhow::Error::new(AccountError::Forbidden));
+        return Err(AppError::forbidden("Not authorized to edit this account"));
     }
 
     let target = account::get_user_by_id(db.pool(), &req.target_user_id, mk)
         .await
-        .map_err(|_| anyhow::Error::new(AccountError::NotFound))?;
+        .map_err(|_| AppError::not_found("Target user not found"))?;
 
     if let Some(new_username) = &req.new_username {
         if !new_username.is_empty() {
-            account::change_username(db.pool(), &target.id, new_username)
-                .await
-                .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+            account::change_username(db.pool(), &target.id, new_username).await?;
         }
     }
 
     if let Some(new_password) = &req.new_password {
         if !new_password.is_empty() {
             account::change_password_and_revoke_refresh_tokens(db.pool(), &target.id, new_password)
-                .await
-                .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+                .await?;
         }
     }
 
     if let Some(display_name) = &req.display_name {
         if !display_name.is_empty() {
-            account::change_display_name(db.pool(), &target.id, display_name)
-                .await
-                .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+            account::change_display_name(db.pool(), &target.id, display_name).await?;
         }
     }
 
     if let Some(role) = &req.role {
         if !role.is_empty() && valid_role(role) {
             if role == "admin" && authorizer.role != "admin" {
-                return Err(anyhow::Error::new(AccountError::Forbidden));
+                return Err(AppError::forbidden("Not authorized to edit this account"));
             }
-            account::change_role(db.pool(), &target.id, role)
-                .await
-                .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+            account::change_role(db.pool(), &target.id, role).await?;
         }
     }
 
-    let updated = account::get_user_by_id(db.pool(), &req.target_user_id, mk)
-        .await
-        .map_err(|e| anyhow::Error::new(AccountError::Internal(e)))?;
+    let updated = account::get_user_by_id(db.pool(), &req.target_user_id, mk).await?;
 
     Ok(UpdateAccountResponse {
         id: req.id.clone(),

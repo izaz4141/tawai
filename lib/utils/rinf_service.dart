@@ -799,8 +799,10 @@ class RinfService {
     String userId,
     List<String> urls,
     String name,
-    String sourceType,
-  ) async {
+    String sourceType, {
+    String accessRule = 'all',
+    SourceRulesPatchInfo? rules,
+  }) async {
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     final stream = AddLibrarySourceResponse.rustSignalStream.where(
       (s) => s.message.id == id,
@@ -811,6 +813,8 @@ class RinfService {
       urls: urls,
       name: name,
       sourceType: sourceType,
+      accessRule: accessRule,
+      rules: rules ?? const SourceRulesPatchInfo(),
     ).sendSignalToRust();
     final signal = await stream.first;
     return (sourceId: signal.message.sourceId, success: signal.message.success);
@@ -825,6 +829,29 @@ class RinfService {
       id: id,
       userId: userId,
       sourceId: sourceId,
+    ).sendSignalToRust();
+    final signal = await stream.first;
+    return signal.message.success;
+  }
+
+  Future<bool> updateLibrarySource(
+    String userId,
+    String sourceId, {
+    String? name,
+    String? accessRule,
+    SourceRulesPatchInfo? rules,
+  }) async {
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final stream = UpdateLibrarySourceResponse.rustSignalStream.where(
+      (s) => s.message.id == id,
+    );
+    UpdateLibrarySourceRequest(
+      id: id,
+      userId: userId,
+      sourceId: sourceId,
+      name: name,
+      accessRule: accessRule,
+      rules: rules ?? const SourceRulesPatchInfo(),
     ).sendSignalToRust();
     final signal = await stream.first;
     return signal.message.success;

@@ -11,6 +11,7 @@ use crate::audio::tags::derive_sort_name;
 use crate::db::database::DatabasePool;
 use crate::db::library;
 use crate::db::library::{AlbumWriteMeta, TrackTagMeta};
+use crate::db::library_source;
 use crate::libsources;
 use crate::signals::library::{LibrarySourceInfo, ScanProgress, ScanResult};
 use crate::utils::logger;
@@ -304,6 +305,8 @@ pub async fn run_scan(
     // -----------------------------------------------------------------------
     let mut filesystem_paths: HashSet<String> = HashSet::new();
     let mut source_entries: HashMap<String, Vec<libsources::EnumeratedTrack>> = HashMap::new();
+    let mut parsers: HashMap<String, libsources::SourceParser> = HashMap::new();
+    let mut resolvers: HashMap<String, libsources::SourceUrlResolver> = HashMap::new();
 
     for source in &sources {
         send_progress(
@@ -318,18 +321,17 @@ pub async fn run_scan(
             },
         );
 
-        let parser =
-            match libsources::get_parser(&source.source_type, client.clone(), context.clone()) {
-                Some(p) => p,
-                None => {
-                    stream_log(
-                        &log_tx,
-                        "ERROR",
-                        format!("Unknown source type: {}", source.source_type),
-                    );
-                    continue;
-                }
-            };
+        let parser = match libsources::get_parser(source.clone(), client.clone(), context.clone()) {
+            Some(p) => p,
+            None => {
+                stream_log(
+                    &log_tx,
+                    "ERROR",
+                    format!("Unknown source type: {}", source.source_type),
+                );
+                continue;
+            }
+        };
 
         let mut resolver = libsources::SourceUrlResolver::new();
         let url = match resolver.resolve(&source.urls, Some(&client), None).await {
@@ -347,10 +349,7 @@ pub async fn run_scan(
             }
         };
 
-        let entries = match parser
-            .enumerate_tracks(pool, &url, &source.urls, master_key)
-            .await
-        {
+        let entries = match parser.enumerate_tracks(&url).await {
             Ok(p) => p,
             Err(e) => {
                 stream_log(
@@ -368,6 +367,8 @@ pub async fn run_scan(
         for entry in &entries {
             filesystem_paths.insert(entry.path.clone());
         }
+        parsers.insert(source.id.clone(), parser);
+        resolvers.insert(source.id.clone(), resolver);
         source_entries.insert(source.id.clone(), entries);
     }
 
@@ -441,9 +442,7 @@ pub async fn run_scan(
     let mut unresolved_delete_paths: HashSet<String> = HashSet::new();
     let mut replace_ids_set: HashSet<String> = HashSet::new();
     for source in &sources {
-        let Some(parser) =
-            libsources::get_parser(&source.source_type, client.clone(), context.clone())
-        else {
+        let Some(parser) = parsers.get(&source.id) else {
             continue;
         };
         let Some(entries) = source_entries.get(&source.id) else {
@@ -591,14 +590,33 @@ pub async fn run_scan(
             continue;
         }
 
-        let parser =
-            match libsources::get_parser(&source.source_type, client.clone(), context.clone()) {
-                Some(p) => p,
-                None => continue,
-            };
+        let Some(mut parser) = parsers.remove(&source.id) else {
+            continue;
+        };
+        let Some(resolver) = resolvers.get_mut(&source.id) else {
+            continue;
+        };
 
-        let mut resolver = libsources::SourceUrlResolver::new();
         for entry in new_entries {
+            let current_source =
+                match library_source::guard_source_identity(pool, source, master_key).await {
+                    Ok(guard) => guard.source().clone(),
+                    Err(e) => {
+                        stream_log(
+                            &log_tx,
+                            "WARN",
+                            format!(
+                                "Skipping scan for replaced or removed source '{}': {}",
+                                source.name, e
+                            ),
+                        );
+                        continue;
+                    }
+                };
+            parser = parser.with_source(current_source.clone());
+            if current_source.urls != source.urls {
+                resolver.clear_cache();
+            }
             let file_path = &entry.path;
             send_progress(
                 &progress,
@@ -607,12 +625,16 @@ pub async fn run_scan(
                     files_scanned: scanned_count,
                     total_files: to_scan_count,
                     stage: "scanning".to_string(),
-                    current_source: source.name.clone(),
+                    current_source: current_source.name.clone(),
                     ..Default::default()
                 },
             );
             let url = match resolver
-                .resolve(&source.urls, Some(&client), Some(file_path.as_str()))
+                .resolve(
+                    &current_source.urls,
+                    Some(&client),
+                    Some(file_path.as_str()),
+                )
                 .await
             {
                 Ok(u) => u,
@@ -620,14 +642,23 @@ pub async fn run_scan(
                     stream_log(
                         &log_tx,
                         "WARN",
-                        format!("No reachable URL for '{}': {}", source.name, e),
+                        format!("No reachable URL for '{}': {}", current_source.name, e),
                     );
                     continue;
                 }
             };
 
-            let mut track = match parser
-                .scan_file(&url, &source.urls, file_path, entry.id.as_deref(), &log_tx)
+            let libsources::ScannedTrack {
+                mut track,
+                source_guard,
+            } = match parser
+                .scan_file(
+                    &url,
+                    file_path,
+                    entry.id.as_deref(),
+                    Some(&libsources::SourceScanPolicy { pool, master_key }),
+                    &log_tx,
+                )
                 .await
             {
                 Ok(t) => t,
@@ -665,7 +696,9 @@ pub async fn run_scan(
             }
 
             if (track.track_gain.is_none() || track.track_peak.is_none())
-                && crate::libsources::is_editable(&source.source_type)
+                && current_source
+                    .rules
+                    .is_editable(&current_source.source_type)
             {
                 match ffmpeg::measure_loudness(&track.file_path).await {
                     Ok(m) => {
@@ -688,36 +721,58 @@ pub async fn run_scan(
 
             scanned_count += 1;
 
-            // Replacement re-provision: drop the stale row by its federated id
-            // first, so the path stays unique and the old fingerprint can't
-            // veto the new copy.
-            if let Some(track_id) = entry.id.as_deref() {
-                if replace_ids_set.contains(track_id) {
-                    if let Err(e) = library::delete_track_by_id(pool, track_id).await {
+            let source_guard = match source_guard {
+                Some(guard) => guard,
+                None => match library_source::guard_source_identity(pool, source, master_key).await
+                {
+                    Ok(guard) => guard,
+                    Err(e) => {
                         stream_log(
                             &log_tx,
-                            "ERROR",
+                            "WARN",
                             format!(
-                                "Failed to remove replaced track '{}' before re-insert: {}",
-                                track_id, e
+                                "Skipping insert for replaced or removed source '{}': {}",
+                                source.name, e
                             ),
                         );
+                        continue;
+                    }
+                },
+            };
+
+            let outcome = {
+                // Replacement re-provision: drop the stale row by its federated id
+                // first, so the path stays unique and the old fingerprint can't
+                // veto the new copy.
+                if let Some(track_id) = entry.id.as_deref() {
+                    if replace_ids_set.contains(track_id) {
+                        if let Err(e) = library::delete_track_by_id(pool, track_id).await {
+                            stream_log(
+                                &log_tx,
+                                "ERROR",
+                                format!(
+                                    "Failed to remove replaced track '{}' before re-insert: {}",
+                                    track_id, e
+                                ),
+                            );
+                        }
                     }
                 }
-            }
 
-            let outcome = insert_track_to_db(
-                pool,
-                &track,
-                entry.id.as_deref(),
-                &source.id,
-                force,
-                &mut stale_fp_to_track,
-                &mut total_new,
-                &mut total_duplicates,
-                &log_tx,
-            )
-            .await;
+                insert_track_to_db(
+                    pool,
+                    &track,
+                    entry.id.as_deref(),
+                    &source.id,
+                    force,
+                    &mut stale_fp_to_track,
+                    &mut total_new,
+                    &mut total_duplicates,
+                    &log_tx,
+                )
+                .await
+            };
+            drop(source_guard);
 
             match &outcome {
                 InsertOutcome::Inserted { album_id, .. } => {
@@ -753,16 +808,45 @@ pub async fn run_scan(
                     }
                 }
                 InsertOutcome::Duplicate => {
+                    let mutation_guard =
+                        match library_source::guard_source_mutation(pool, source, master_key).await
+                        {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                stream_log(
+                                    &log_tx,
+                                    "WARN",
+                                    format!(
+                                        "Skipping duplicate cleanup for source '{}': {}",
+                                        source.name, e
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
                     // A surviving copy exists (or was kept this scan) — remove this file.
-                    // `mirror_remote = false`: scan-time cleanup must never propagate
-                    // the delete back to a remote server's shared copy.
+                    // Scan-time cleanup removes only local media and must never
+                    // propagate the delete back to a remote server's shared copy.
                     match parser
-                        .delete(pool, file_path, &url, &source.urls, false)
+                        .delete(
+                            pool,
+                            file_path,
+                            None,
+                            &url,
+                            crate::libsources::DeleteOptions {
+                                propagate_remote: false,
+                                delete_local_file: true,
+                            },
+                        )
                         .await
                     {
                         Ok(()) => {
                             total_duplicates_deleted += 1;
-                            logger::info(&format!("Deleted duplicate file '{}'", file_path));
+                            logger::info(&format!(
+                                "Deleted duplicate file '{}' from source '{}'",
+                                file_path,
+                                mutation_guard.source().name
+                            ));
                         }
                         Err(e) => {
                             stream_log(

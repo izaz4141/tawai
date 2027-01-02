@@ -2,6 +2,11 @@ use std::sync::Weak;
 
 use crate::app_context::AppContext;
 use crate::db::database::DatabasePool;
+use crate::error::{
+    AppError, CODE_PARTIAL_DELETION, CODE_REMOTE_DELETE_UNKNOWN, CODE_SOURCE_MISMATCH,
+    CODE_TRACK_NOT_FOUND,
+};
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::master_key::KeyBytes;
 
@@ -52,6 +57,61 @@ pub async fn lookup_track(
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::lookup_track(p, track_id).await,
         DatabasePool::Postgres(p) => super::library_pg::lookup_track(p, track_id).await,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackTrackSnapshot {
+    pub track: TrackInfo,
+    pub rules: SourceRules,
+    pub source_type: String,
+    pub history_id: Option<String>,
+}
+
+#[tracing::instrument(
+    name = "db.library.lookup_track_with_rules",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "lookup_track_with_rules"),
+    err
+)]
+pub async fn lookup_track_with_rules(
+    pool: &DatabasePool,
+    track_id: &str,
+) -> anyhow::Result<Option<(TrackInfo, SourceRules)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => super::library_sq::lookup_track_with_rules(p, track_id).await,
+        DatabasePool::Postgres(p) => super::library_pg::lookup_track_with_rules(p, track_id).await,
+    }
+}
+
+#[tracing::instrument(
+    name = "db.library.lookup_track_with_rules_and_record_playback",
+    skip_all,
+    fields(
+        db.system = pool.kind(),
+        db.operation.name = "lookup_track_with_rules_and_record_playback"
+    ),
+    err
+)]
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &DatabasePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> anyhow::Result<Option<PlaybackTrackSnapshot>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::lookup_track_with_rules_and_record_playback(
+                p, user_id, track_id, source,
+            )
+            .await
+        }
     }
 }
 
@@ -296,6 +356,26 @@ pub async fn all_track_source_keys(
 }
 
 #[tracing::instrument(
+    name = "db.library.track_source_keys_by_paths",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "track_source_keys_by_paths"),
+    err
+)]
+pub async fn track_source_keys_by_paths(
+    pool: &DatabasePool,
+    file_paths: &[String],
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::track_source_keys_by_paths(p, file_paths).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::track_source_keys_by_paths(p, file_paths).await
+        }
+    }
+}
+
+#[tracing::instrument(
     name = "db.library.track_id_by_file_path",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "track_id_by_file_path"),
@@ -315,6 +395,21 @@ pub async fn delete_track_by_id(pool: &DatabasePool, track_id: &str) -> anyhow::
     match pool {
         DatabasePool::Sqlite(p) => super::library_sq::delete_track_by_id(p, track_id).await,
         DatabasePool::Postgres(p) => super::library_pg::delete_track_by_id(p, track_id).await,
+    }
+}
+
+pub async fn delete_track_by_id_in_source(
+    pool: &DatabasePool,
+    track_id: &str,
+    source_id: &str,
+) -> anyhow::Result<()> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::delete_track_by_id_in_source(p, track_id, source_id).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::delete_track_by_id_in_source(p, track_id, source_id).await
+        }
     }
 }
 
@@ -658,19 +753,22 @@ pub async fn set_track_file_path(
 }
 
 /// Refresh a track's stored SHA-256 after its on-disk bytes changed (e.g. a
-/// tag write reused the file without a rescan). Matches on `file_path` because
-/// the tag-edit flows only know the path, not the track id.
-pub async fn update_file_hash_by_path(
+/// tag write reused the file without a rescan). Matches both id and path so a
+/// replacement row cannot inherit the old write's hash.
+pub async fn update_file_hash_by_track_path(
     pool: &DatabasePool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_sq::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_file_hash_by_path(p, file_path, file_hash).await
+            super::library_pg::update_file_hash_by_track_path(p, track_id, file_path, file_hash)
+                .await
         }
     }
 }
@@ -679,15 +777,30 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &DatabasePool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &crate::audio::tags::AudioTag,
     clear_cover: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match pool {
         DatabasePool::Sqlite(p) => {
-            super::library_sq::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_sq::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
         DatabasePool::Postgres(p) => {
-            super::library_pg::update_track_tags_from_audio_tag(p, track_id, tag, clear_cover).await
+            super::library_pg::update_track_tags_from_audio_tag(
+                p,
+                track_id,
+                expected_file_path,
+                tag,
+                clear_cover,
+            )
+            .await
         }
     }
 }
@@ -736,6 +849,75 @@ pub async fn delete_tracks_by_source_id(
     }
 }
 
+fn partial_deletion_error(
+    track_id: &str,
+    source: &crate::signals::library::LibrarySourceInfo,
+    cause: impl std::fmt::Display,
+) -> AppError {
+    AppError::internal(format!(
+        "Partial deletion for track '{track_id}' from source '{}': remote deletion succeeded but deletion did not complete: {cause}",
+        source.name
+    ))
+    .with_code(CODE_PARTIAL_DELETION)
+}
+
+fn partial_absent_deletion_error(
+    track_id: &str,
+    source: &crate::signals::library::LibrarySourceInfo,
+    cause: impl std::fmt::Display,
+) -> AppError {
+    AppError::internal(format!(
+        "Partial deletion for track '{track_id}' from source '{}': remote copies were confirmed absent but deletion did not complete: {cause}",
+        source.name
+    ))
+    .with_code(CODE_PARTIAL_DELETION)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedTrackInstance {
+    pub file_path: String,
+    pub file_hash: Option<String>,
+    pub added_at: String,
+}
+
+impl ExpectedTrackInstance {
+    fn matches(&self, target: &super::library_source::TrackDeleteInstance) -> bool {
+        self.file_path == target.file_path
+            && self.file_hash == target.file_hash
+            && self.added_at == target.added_at
+    }
+}
+
+fn validate_expected_instance(
+    track_id: &str,
+    expected: Option<&ExpectedTrackInstance>,
+    target: &super::library_source::TrackDeleteInstance,
+) -> Result<(), AppError> {
+    if let Some(expected) = expected
+        && !expected.matches(target)
+    {
+        return Err(AppError::conflict(format!(
+            "Track {track_id} instance changed before deletion"
+        ))
+        .with_code(CODE_SOURCE_MISMATCH));
+    }
+    Ok(())
+}
+
+/// Revalidate the track row belongs to the guarded source.
+async fn validate_track_delete_state(
+    pool: &DatabasePool,
+    source: &crate::signals::library::LibrarySourceInfo,
+    track_id: &str,
+) -> Result<super::library_source::TrackDeleteInstance, AppError> {
+    super::library_source::get_track_delete_instance(pool, track_id, &source.id)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found(format!("Track {track_id} not found or has no source"))
+                .with_code(CODE_TRACK_NOT_FOUND)
+        })
+}
+
 /// Deletes a single track after verifying the requesting user can access its
 /// source. Physical deletion happens on the source itself , then the
 /// library row (and its related rows) are removed.
@@ -753,49 +935,224 @@ pub async fn delete_track(
     client: &reqwest::Client,
     user_id: &str,
     track_id: &str,
+    expected_source_id: Option<&str>,
+    propagate: bool,
     master_key: &KeyBytes,
     context: Weak<AppContext>,
-) -> anyhow::Result<()> {
-    let source = super::library_source::get_source_info_by_track_id(pool, track_id, master_key)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Track {} not found or has no source", track_id))?;
-
-    let role = super::account::get_user_role(pool, user_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("User {} not found", user_id))?;
-
-    if !super::library_source::can_access_source(
-        &source.owner_id,
+) -> Result<(), AppError> {
+    delete_track_expecting_instance(
+        pool,
+        client,
         user_id,
-        &role,
-        &source.access_rule,
-    ) {
-        anyhow::bail!(
-            "User {} does not have access to track {}",
-            user_id,
-            track_id
-        );
-    }
+        track_id,
+        expected_source_id,
+        None,
+        propagate,
+        master_key,
+        context,
+    )
+    .await
+}
 
-    let track = lookup_track(pool, track_id)
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_track_expecting_instance(
+    pool: &DatabasePool,
+    client: &reqwest::Client,
+    user_id: &str,
+    track_id: &str,
+    expected_source_id: Option<&str>,
+    expected_instance: Option<&ExpectedTrackInstance>,
+    propagate: bool,
+    master_key: &KeyBytes,
+    context: Weak<AppContext>,
+) -> Result<(), AppError> {
+    let initial_target = super::library_source::get_track_delete_target(pool, track_id, master_key)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Track {} not found", track_id))?;
-
-    if let Some(parser) =
-        crate::libsources::get_parser(&source.source_type, client.clone(), context)
+        .ok_or_else(|| {
+            AppError::not_found(format!("Track {track_id} not found or has no source"))
+                .with_code(CODE_TRACK_NOT_FOUND)
+        })?;
+    validate_expected_instance(track_id, expected_instance, &initial_target.instance)?;
+    let initial_source = initial_target.source;
+    if let Some(expected_source_id) = expected_source_id
+        && initial_source.id != expected_source_id
     {
-        let mut resolver = crate::libsources::SourceUrlResolver::new();
-        if let Ok(url) = resolver
-            .resolve(&source.urls, Some(client), Some(&track.file_path))
-            .await
-        {
-            parser
-                .delete(pool, &track.file_path, &url, &source.urls, true)
-                .await?;
-        }
+        return Err(AppError::conflict(format!(
+            "Track {track_id} not found in source {expected_source_id}"
+        ))
+        .with_code(CODE_SOURCE_MISMATCH));
     }
 
-    delete_track_by_file_path(pool, &track.file_path).await?;
+    let authorized = super::library_source::authorize_source_mutation(
+        pool,
+        &initial_source,
+        user_id,
+        master_key,
+        super::library_source::SourceAccessMode::Write,
+    )
+    .await?;
+    let mut source = authorized.source().clone();
+    let mut parser = crate::libsources::get_parser(source.clone(), client.clone(), context);
+
+    let mut mutation_guard = Some(authorized.into_guard());
+    let mut target = validate_track_delete_state(pool, &source, track_id).await?;
+    validate_expected_instance(track_id, expected_instance, &target)?;
+    let forward_remote = propagate && source.rules.propagate_deletes;
+
+    let mut remote_deleted = false;
+    if forward_remote && matches!(source.source_type.as_str(), "tawai" | "jellyfin") {
+        let peer_source = source.clone();
+        let handed_off_target = target.clone();
+        let peer_file_path = handed_off_target.file_path.clone();
+        drop(mutation_guard.take());
+
+        match peer_source.source_type.as_str() {
+            "tawai" => {
+                if let Some(parser) = parser.as_ref() {
+                    match parser.propagate_remote_delete(Some(track_id)).await {
+                        Ok(summary) => {
+                            remote_deleted = summary.deleted_peers() > 0;
+                        }
+                        Err(e) => {
+                            let progress = e.downcast_ref::<
+                                crate::libsources::tawai::PropagateRemoteDeleteError,
+                            >();
+                            if progress.is_some_and(|err| err.completed_deleted() > 0) {
+                                return Err(partial_deletion_error(track_id, &peer_source, e));
+                            }
+                            if progress.is_some_and(|err| err.outcome_unknown()) {
+                                return Err(AppError::internal(format!(
+                                    "Remote deletion outcome for track '{track_id}' from source '{}' is unknown; recheck peer state: {e}",
+                                    peer_source.name
+                                ))
+                                .with_code(CODE_REMOTE_DELETE_UNKNOWN));
+                            }
+                            if progress.is_some_and(|err| err.completed_absent() > 0) {
+                                return Err(partial_absent_deletion_error(
+                                    track_id,
+                                    &peer_source,
+                                    e,
+                                ));
+                            }
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
+            "jellyfin" => {
+                let mut resolver = crate::libsources::SourceUrlResolver::new();
+                let url = resolver
+                    .resolve(&peer_source.urls, Some(client), Some(&peer_file_path))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to resolve source URL for remote delete: {e}")
+                    })?;
+                if let Some(parser) = parser.as_ref() {
+                    parser
+                        .delete(
+                            pool,
+                            &peer_file_path,
+                            Some(track_id),
+                            &url,
+                            crate::libsources::DeleteOptions {
+                                propagate_remote: true,
+                                delete_local_file: false,
+                            },
+                        )
+                        .await?;
+                    remote_deleted = true;
+                }
+            }
+            _ => {}
+        }
+
+        let guard = match super::library_source::authorize_source_mutation(
+            pool,
+            &peer_source,
+            user_id,
+            master_key,
+            super::library_source::SourceAccessMode::Write,
+        )
+        .await
+        .map(|authorized| authorized.into_guard())
+        {
+            Ok(guard) => guard,
+            Err(e) => {
+                if remote_deleted {
+                    return Err(partial_deletion_error(track_id, &peer_source, e));
+                }
+                return Err(e);
+            }
+        };
+        source = guard.source().clone();
+        parser = parser.map(|parser| parser.with_source(source.clone()));
+        target = match validate_track_delete_state(pool, &source, track_id).await {
+            Ok(target) => target,
+            Err(e) => {
+                if remote_deleted {
+                    return Err(partial_deletion_error(track_id, &source, e));
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = validate_expected_instance(track_id, expected_instance, &target) {
+            if remote_deleted {
+                return Err(partial_deletion_error(track_id, &source, e));
+            }
+            return Err(e);
+        }
+        if !handed_off_target.same_track_instance(&target) {
+            let cause = format!(
+                "track '{track_id}' was replaced while remote deletion was in progress; preserved replacement at '{}'",
+                target.file_path
+            );
+            if remote_deleted {
+                return Err(partial_deletion_error(track_id, &source, cause));
+            }
+            return Err(AppError::conflict(cause).with_code(CODE_SOURCE_MISMATCH));
+        }
+        mutation_guard = Some(guard);
+    }
+
+    let _mutation_guard = mutation_guard.expect("guard held for local mutation");
+
+    let local_result: Result<(), AppError> = async {
+        let mut delete_step_completed = false;
+        if let Some(parser) = parser {
+            parser
+                .delete(
+                    pool,
+                    &target.file_path,
+                    Some(track_id),
+                    "",
+                    crate::libsources::DeleteOptions {
+                        propagate_remote: false,
+                        delete_local_file: true,
+                    },
+                )
+                .await?;
+            delete_step_completed = true;
+        }
+
+        if let Err(e) = delete_track_by_id_in_source(pool, track_id, &source.id).await {
+            if delete_step_completed && !remote_deleted {
+                return Err(AppError::internal(format!(
+                    "Partial deletion for track '{track_id}' from source '{}': deletion step completed but catalog row cleanup failed: {e}",
+                    source.name
+                ))
+                .with_code(CODE_PARTIAL_DELETION));
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = local_result {
+        if remote_deleted {
+            return Err(partial_deletion_error(track_id, &source, e));
+        }
+        return Err(e);
+    }
     Ok(())
 }
 

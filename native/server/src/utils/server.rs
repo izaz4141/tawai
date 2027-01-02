@@ -10,6 +10,7 @@ use crate::utils::ratelimit::RateLimiters;
 use axum::Router;
 use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
+use nadeko_core::error::AppError;
 use nadeko_core::master_key::KeyBytes;
 use nadeko_server::auth::{AuthState, JwtResponse, SessionResponse};
 use nadeko_server::cookies::{CookieNames, SessionTokens};
@@ -25,6 +26,12 @@ pub const COOKIE_NAMES: CookieNames = CookieNames {
     refresh: "tawai_refresh",
     secure: true,
 };
+
+pub struct CurrentUser {
+    pub db: Arc<tawai_core::db::database::DatabaseManager>,
+    pub mk: KeyBytes,
+    pub user: tawai_core::signals::User,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -53,6 +60,19 @@ impl AppState {
             tcore::utils::logger::error(&format!("master key unavailable: {e}"));
             StatusCode::INTERNAL_SERVER_ERROR
         })
+    }
+
+    /// Loads the master key and authenticated user for a request.
+    pub async fn current_user(&self, user_id: &str) -> Result<CurrentUser, AppError> {
+        let mk = self.context.master_key_bytes().map_err(|e| {
+            tcore::utils::logger::error(&format!("master key unavailable: {e}"));
+            AppError::internal("Master key unavailable")
+        })?;
+        let db = self.context.db().await;
+        let user = tawai_core::db::account::get_user_by_id(db.pool(), user_id, &mk)
+            .await
+            .map_err(|_| AppError::unauthorized("User not found"))?;
+        Ok(CurrentUser { db, mk, user })
     }
 }
 

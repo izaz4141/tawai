@@ -1,8 +1,9 @@
 use anyhow::Result;
 use sqlx::{Row, SqlitePool};
 
-use super::library::{AlbumWriteMeta, TrackTagMeta};
+use super::library::{AlbumWriteMeta, PlaybackTrackSnapshot, TrackTagMeta};
 use crate::audio::tags::{AudioTag, derive_sort_name};
+use crate::libsources::rule::SourceRules;
 use crate::signals::library::{AlbumInfo, ArtistInfo, PlaylistInfo, TrackInfo};
 use nadeko_core::helper::sha256_hex;
 
@@ -33,6 +34,113 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
     } else {
         Ok(None)
     }
+}
+
+pub async fn lookup_track_with_rules(
+    pool: &SqlitePool,
+    track_id: &str,
+) -> Result<Option<(TrackInfo, SourceRules)>> {
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = ?"#,
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row {
+        let source_type: String = row.get("source_type");
+        let rules_json: String = row.get("source_rules");
+        let mut info = map_track_row(row);
+        info.artists = get_track_artists(pool, &info.id).await?;
+        Ok(Some((
+            info,
+            SourceRules::parse_for(&source_type, &rules_json),
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+pub async fn lookup_track_with_rules_and_record_playback(
+    pool: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    source: &str,
+) -> Result<Option<PlaybackTrackSnapshot>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        r#"SELECT t.id, t.title, t.album_id, COALESCE(a.title, 'Unknown Album') AS album_title,
+                  ar.name AS artists_string,
+                  t.track_num, t.disc_num, t.duration_secs, t.file_path, t.file_size,
+t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.encoder, t.script, t.lyrics, t.track_gain, t.track_peak,
+                   a.date AS release_date,
+                   ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
+                   ls.name AS source, ls.source_type AS source_type, ls.rules AS source_rules, t.cover,
+                   (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
+            FROM tracks t
+            JOIN albums a ON t.album_id = a.id
+            JOIN artists ar ON t.artist_id = ar.id
+            JOIN library_sources ls ON t.source_id = ls.id
+            WHERE t.id = ?"#,
+    )
+    .bind(track_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let source_type: String = row.get("source_type");
+    let rules_json: String = row.get("source_rules");
+    let mut info = map_track_row(row);
+    let artist_rows = sqlx::query(
+        r#"SELECT ar.id, ar.name, ar.sort_name, ar.mbid, ar.thumbnail_url,
+                  0 AS album_count,
+                  0 AS track_count
+           FROM track_artists ta
+           JOIN artists ar ON ta.artist_id = ar.id
+           WHERE ta.track_id = ?
+           ORDER BY ta.artist_id"#,
+    )
+    .bind(&info.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    info.artists = artist_rows.into_iter().map(map_artist_row).collect();
+    let rules = SourceRules::parse_for(&source_type, &rules_json);
+    let history_id = if rules.record_history {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO playback_history (id, user_id, track_id, source) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(track_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+        Some(id)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Some(PlaybackTrackSnapshot {
+        track: info,
+        rules,
+        source_type,
+        history_id,
+    }))
 }
 
 pub async fn lookup_track_by_file_path(
@@ -641,6 +749,24 @@ pub async fn all_track_source_keys(pool: &SqlitePool) -> Result<Vec<(String, Str
     Ok(rows)
 }
 
+pub async fn track_source_keys_by_paths(
+    pool: &SqlitePool,
+    file_paths: &[String],
+) -> Result<Vec<(String, String, String)>> {
+    if file_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; file_paths.len()].join(",");
+    let sql =
+        format!("SELECT source_id, id, file_path FROM tracks WHERE file_path IN ({placeholders})");
+    let mut query = sqlx::query_as(&sql);
+    for path in file_paths {
+        query = query.bind(path);
+    }
+    let rows = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
 pub async fn track_id_by_file_path(pool: &SqlitePool, file_path: &str) -> Result<Option<String>> {
     let id: Option<String> = sqlx::query_scalar("SELECT id FROM tracks WHERE file_path = ?")
         .bind(file_path)
@@ -749,6 +875,19 @@ pub async fn delete_track_by_id(pool: &SqlitePool, track_id: &str) -> Result<()>
     Ok(())
 }
 
+pub async fn delete_track_by_id_in_source(
+    pool: &SqlitePool,
+    track_id: &str,
+    source_id: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM tracks WHERE id = ? AND source_id = ?")
+        .bind(track_id)
+        .bind(source_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_all_library(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
 
@@ -785,6 +924,7 @@ fn map_track_row(row: sqlx::sqlite::SqliteRow) -> TrackInfo {
         track_peak: row.get("track_peak"),
         source_type: row.get("source_type"),
         file_hash: row.try_get("file_hash").ok().flatten(),
+        added_at: row.try_get("added_at").ok().flatten().unwrap_or_default(),
         sample_rate: row.try_get("sample_rate").ok().flatten(),
         acoust_id_fingerprint: row.try_get("fingerprint").ok().flatten(),
         acoust_id: row.try_get("acoust_id").ok().flatten(),
@@ -973,7 +1113,7 @@ t.bitrate, t.mbid_recording, t.mbid_track, t.isrc, t.comment, t.copyright, t.enc
                    a.date AS release_date,
                    ar.mbid AS artist_mbid, a.release_mbid AS release_mbid,
                    ls.name AS source, ls.source_type AS source_type, t.cover,
-                   t.file_hash, t.sample_rate,
+                   t.file_hash, t.added_at, t.sample_rate,
                    (SELECT f.fingerprint FROM fingerprints f WHERE f.track_id = t.id) AS fingerprint,
                    (SELECT f.acoust_id FROM fingerprints f WHERE f.track_id = t.id) AS acoust_id,
                    (SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id) AS genres
@@ -1257,17 +1397,22 @@ pub async fn set_track_file_path(
     Ok(())
 }
 
-pub async fn update_file_hash_by_path(
+pub async fn update_file_hash_by_track_path(
     pool: &SqlitePool,
+    track_id: &str,
     file_path: &str,
     file_hash: &str,
-) -> Result<()> {
-    sqlx::query("UPDATE tracks SET file_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE file_path = ?")
-        .bind(file_hash)
-        .bind(file_path)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE tracks SET file_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND file_path = ?",
+    )
+    .bind(file_hash)
+    .bind(track_id)
+    .bind(file_path)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
 }
 
 /// Apply a full tag-editor edit to an existing library track row.
@@ -1280,9 +1425,10 @@ pub async fn update_file_hash_by_path(
 pub async fn update_track_tags_from_audio_tag(
     pool: &SqlitePool,
     track_id: &str,
+    expected_file_path: &str,
     tag: &AudioTag,
     clear_cover: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
 
     // Track artists: the primary/combined entry carries the recording artist
@@ -1322,7 +1468,7 @@ pub async fn update_track_tags_from_audio_tag(
 
     // Set the editable track columns directly. Numeric fields use a `0`
     // sentinel for "absent", so keep the existing value in that case.
-    sqlx::query(
+    let updated = sqlx::query(
         r#"UPDATE tracks SET title = ?, album_id = ?, artist_id = ?,
            disc_num = COALESCE(?, disc_num),
            track_num = COALESCE(?, track_num),
@@ -1335,7 +1481,7 @@ pub async fn update_track_tags_from_audio_tag(
            lyrics = ?,
            cover = CASE WHEN ? THEN ? ELSE COALESCE(?, tracks.cover) END,
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-           WHERE id = ?"#,
+           WHERE id = ? AND file_path = ?"#,
     )
     .bind(&tag.title)
     .bind(&album_id)
@@ -1353,8 +1499,14 @@ pub async fn update_track_tags_from_audio_tag(
     .bind(tag.cover.as_deref())
     .bind(tag.cover.as_deref())
     .bind(track_id)
+    .bind(expected_file_path)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
 
     // Rebuild track-artist links
     sqlx::query("DELETE FROM track_artists WHERE track_id = ?")
@@ -1400,7 +1552,7 @@ pub async fn update_track_tags_from_audio_tag(
     }
 
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Update the library row for `file_path` with an edited tag set. Returns
@@ -1418,10 +1570,7 @@ pub async fn sync_track_tags_by_file_path(
             .fetch_optional(pool)
             .await?;
     match track_id {
-        Some(id) => {
-            update_track_tags_from_audio_tag(pool, &id, tag, clear_cover).await?;
-            Ok(true)
-        }
+        Some(id) => update_track_tags_from_audio_tag(pool, &id, file_path, tag, clear_cover).await,
         None => Ok(false),
     }
 }
@@ -1561,4 +1710,1553 @@ pub async fn find_or_create_collection(
         .execute(pool)
         .await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::database::{DatabaseManager, DatabasePool};
+
+    async fn sqlite_test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("test.db");
+        let pool = DatabaseManager::init_db(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("init db");
+        let DatabasePool::Sqlite(pool) = pool else {
+            panic!("expected sqlite pool");
+        };
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-1', 'owner-1', 'x', 'x1', 'x1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-1', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"read_only\":true}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert source");
+        sqlx::query("INSERT INTO artists (id, name) VALUES ('ar-1', 'Artist')")
+            .execute(&pool)
+            .await
+            .expect("insert artist");
+        sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al-1', 'Album', 'ar-1')")
+            .execute(&pool)
+            .await
+            .expect("insert album");
+        (dir, pool)
+    }
+
+    async fn insert_test_track(pool: &SqlitePool, id: &str, file_path: &str, title: &str) {
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES (?, ?, 'al-1', 'ar-1', ?, 'src-1')",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(file_path)
+        .execute(pool)
+        .await
+        .expect("insert track");
+        sqlx::query("INSERT INTO track_artists (track_id, artist_id) VALUES (?, 'ar-1')")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("insert track artist");
+    }
+
+    fn edited_tag() -> AudioTag {
+        AudioTag {
+            title: "Edited".into(),
+            artist: "New Artist".into(),
+            artists: vec!["New Artist".into()],
+            album: "New Album".into(),
+            album_artist: "New Artist".into(),
+            album_artists: vec!["New Artist".into()],
+            disc_number: 1,
+            track_number: 2,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn update_track_tags_requires_matching_id_and_expected_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/replaced.flac", "Old").await;
+
+        let changed = update_track_tags_from_audio_tag(
+            &pool,
+            "track-1",
+            "/music/old.flac",
+            &edited_tag(),
+            false,
+        )
+        .await
+        .expect("mismatched update");
+        assert!(!changed);
+        let title: String = sqlx::query_scalar("SELECT title FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("title");
+        assert_eq!(title, "Old");
+        let artists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artists")
+            .fetch_one(&pool)
+            .await
+            .expect("artist count");
+        assert_eq!(artists, 1);
+
+        let changed = update_track_tags_from_audio_tag(
+            &pool,
+            "track-1",
+            "/music/replaced.flac",
+            &edited_tag(),
+            false,
+        )
+        .await
+        .expect("matching update");
+        assert!(changed);
+        let title: String = sqlx::query_scalar("SELECT title FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("title");
+        assert_eq!(title, "Edited");
+        let artists = get_track_artists(&pool, "track-1")
+            .await
+            .expect("track artists");
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "New Artist");
+    }
+
+    #[tokio::test]
+    async fn lookup_track_with_rules_returns_track_and_rules_snapshot() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let (track, rules) = lookup_track_with_rules(&pool, "track-1")
+            .await
+            .expect("lookup")
+            .expect("track");
+        assert_eq!(track.title, "Track");
+        assert_eq!(track.artists.len(), 1);
+        assert_eq!(track.artists[0].name, "Artist");
+        assert!(rules.read_only);
+        assert!(
+            lookup_track_with_rules(&pool, "missing")
+                .await
+                .expect("missing lookup")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_policy_binds_to_current_track_instance() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":false}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("disable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete old track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
+        assert!(!rules.record_history);
+        assert!(history_id.is_none());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 0);
+
+        sqlx::query(
+            "UPDATE library_sources SET rules = '{\"read_only\":true,\"record_history\":true}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("enable history");
+        delete_track_by_id(&pool, "track-1")
+            .await
+            .expect("delete opted-out track");
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+
+        let PlaybackTrackSnapshot {
+            rules, history_id, ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "local")
+            .await
+            .expect("record")
+            .expect("track");
+        assert!(rules.record_history);
+        assert!(history_id.is_some());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playback_history")
+            .fetch_one(&pool)
+            .await
+            .expect("history count");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn playback_report_preserves_history_label_and_allows_local_jellyfin_name() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query("UPDATE library_sources SET name = 'jellyfin' WHERE id = 'src-1'")
+            .execute(&pool)
+            .await
+            .expect("rename source");
+
+        let PlaybackTrackSnapshot {
+            rules,
+            source_type,
+            history_id,
+            ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "jellyfin")
+            .await
+            .expect("record")
+            .expect("track");
+        assert_eq!(source_type, "local");
+        let history_source: String =
+            sqlx::query_scalar("SELECT source FROM playback_history WHERE id = ?")
+                .bind(history_id.expect("history id"))
+                .fetch_one(&pool)
+                .await
+                .expect("history source");
+        assert_eq!(history_source, "jellyfin");
+        assert!(crate::libsources::rule::report_allows_scrobble(
+            &rules,
+            &source_type
+        ));
+
+        sqlx::query(
+            "UPDATE library_sources SET source_type = 'jellyfin', name = 'Custom', rules = '{\"read_only\":true,\"scrobble\":true}' WHERE id = 'src-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("switch catalog source to jellyfin");
+        let PlaybackTrackSnapshot {
+            rules,
+            source_type,
+            history_id,
+            ..
+        } = lookup_track_with_rules_and_record_playback(&pool, "owner-1", "track-1", "Custom")
+            .await
+            .expect("record")
+            .expect("track");
+        assert_eq!(source_type, "jellyfin");
+        assert!(history_id.is_some());
+        assert!(!crate::libsources::rule::report_allows_scrobble(
+            &rules,
+            &source_type
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_track_rejects_mismatched_expected_source() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            Some("other-source"),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("mismatched source must fail");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_MISMATCH);
+        assert!(err.to_string().contains("not found in source"));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_reports_read_only_source_as_read_only() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query("UPDATE library_sources SET name = 'not found source' WHERE id = 'src-1'")
+            .execute(&pool)
+            .await
+            .expect("rename source");
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        let mk = slot.bytes().expect("key bytes");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-1",
+            None,
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("read-only source must fail");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(err.code(), crate::error::CODE_READ_ONLY);
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_in_source_preserves_replacement_at_same_path() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        insert_test_track(&pool, "track-1", "/music/tone.flac", "Track").await;
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-2', 'local', '[\"/music\"]', 'Replacement', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-2', 'Replacement', 'al-1', 'ar-1', '/music/tone.flac', 'src-2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert replacement track");
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        crate::db::library::delete_track_by_id_in_source(&db_pool, "track-1", "src-1")
+            .await
+            .expect("delete original track");
+        let original: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("original count");
+        let replacement: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-2'")
+                .fetch_one(&pool)
+                .await
+                .expect("replacement count");
+        assert_eq!(original, 0);
+        assert_eq!(replacement, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_uses_path_updated_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let old_file = file_dir.path().join("old.wav");
+        let new_file = file_dir.path().join("renamed.wav");
+        std::fs::write(&old_file, b"audio").expect("write old file");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[file_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(old_file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-local",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::rename(&old_file, &new_file).expect("move file");
+        sqlx::query("UPDATE tracks SET file_path = ? WHERE id = 'track-local'")
+            .bind(new_file.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .expect("update track path");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        result.expect("delete must target the updated path");
+        assert!(!old_file.exists());
+        assert!(!new_file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_fails_when_track_disappears_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("track.wav");
+        std::fs::write(&file, b"audio").expect("write file");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[file_dir.path().to_string_lossy().to_string()],
+            "Local",
+            "local",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-local",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("DELETE FROM tracks WHERE id = 'track-local'")
+            .execute(&pool)
+            .await
+            .expect("remove track");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("delete must not report success for a vanished track");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::NotFound);
+        assert_eq!(err.code(), crate::error::CODE_TRACK_NOT_FOUND);
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_source_removes_file_without_propagation() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x25u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("remove.wav");
+        std::fs::write(&file, b"remove").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"propagate_deletes\":false}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("delete local track");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_receiver_removes_file_even_with_propagation_enabled() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x27u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("receiver.wav");
+        std::fs::write(&file, b"receiver").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("delete local track");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_unlink_failure_keeps_row_for_retry() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x28u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("blocked.wav");
+        std::fs::create_dir(&file).expect("create blocking directory");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("unlink failure must not report success");
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+
+        std::fs::remove_dir(&file).expect("remove blocking directory");
+        std::fs::write(&file, b"retry").expect("write file for retry");
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry deletes local track");
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_media_removed_row_failure_reports_partial_deletion() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x29u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("orphan.wav");
+        std::fs::write(&file, b"orphan").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+        sqlx::query(
+            "CREATE TRIGGER fail_track_delete BEFORE DELETE ON tracks BEGIN SELECT RAISE(ABORT, 'forced track delete failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failing trigger");
+
+        let db_pool = DatabasePool::Sqlite(pool.clone());
+        let client = reqwest::Client::new();
+        let err = crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("row cleanup failure must not report success");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+
+        sqlx::query("DROP TRIGGER fail_track_delete")
+            .execute(&pool)
+            .await
+            .expect("drop failing trigger");
+        crate::db::library::delete_track(
+            &db_pool,
+            &client,
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry deletes stale row");
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_local_source_with_propagation_removes_file() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x26u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("remove.wav");
+        std::fs::write(&file, b"remove").expect("write file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"propagate_deletes\":true}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Track', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert local track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("delete local track");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_uses_propagate_deletes_toggled_while_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x22u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &["tawai://127.0.0.1:1@secret?source_id=shared&scheme=http".to_string()],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-tawai', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let lock = crate::db::library_source::lock_source_mutation(&source_id).await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x22u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-tawai",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE library_sources SET rules = ? WHERE id = ?")
+            .bind(r#"{"propagate_deletes":false}"#)
+            .bind(&source_id)
+            .execute(&pool)
+            .await
+            .expect("disable propagation");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        result.expect("delete with propagation disabled must not contact peer");
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-tawai'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_terminal_request_does_not_propagate() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x24u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &["tawai://127.0.0.1:1@secret?source_id=shared&scheme=http".to_string()],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-terminal', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-terminal",
+            Some(&source_id),
+            false,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("terminal delete must not contact peer");
+
+        assert!(!file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-terminal'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_rechecks_access_after_waiting_for_lock() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("track.wav");
+        std::fs::write(&file, b"track").expect("write track");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('user-2', 'user-2', 'x', 'x2', 'x2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user-2");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-shared', 'local', '[\"/music\"]', 'Shared', 'owner-1', 'all', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert shared source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-shared', 'Track', 'al-1', 'ar-1', ?, 'src-shared')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert shared track");
+
+        let lock = crate::db::library_source::lock_source_mutation("src-shared").await;
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x33u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "user-2",
+                "track-shared",
+                Some("src-shared"),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE library_sources SET access_rule = 'owner' WHERE id = 'src-shared'")
+            .execute(&pool)
+            .await
+            .expect("revoke access");
+        drop(lock);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("revoked access must fail delete");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Forbidden);
+        assert_eq!(
+            err.code(),
+            nadeko_core::error::ErrorKind::Forbidden.default_code()
+        );
+        assert!(file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-shared'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_rejects_stale_expected_instance() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x29u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("restored.wav");
+        std::fs::write(&file, b"restored").expect("write restored file");
+        sqlx::query(
+            "INSERT INTO library_sources (id, source_type, urls, name, owner_id, access_rule, rules) VALUES ('src-local', 'local', '[\"/music\"]', 'Local', 'owner-1', 'all', '{\"propagate_deletes\":true}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert local source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-local', 'Restored', 'al-1', 'ar-1', ?, 'src-local')",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .expect("insert restored track");
+
+        let expected = crate::db::library::ExpectedTrackInstance {
+            file_path: file.to_string_lossy().to_string(),
+            file_hash: None,
+            added_at: "stale-added-at".to_string(),
+        };
+        let err = crate::db::library::delete_track_expecting_instance(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-local",
+            Some("src-local"),
+            Some(&expected),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("stale expected instance must be rejected");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Conflict);
+        assert_eq!(err.code(), crate::error::CODE_SOURCE_MISMATCH);
+        assert!(file.exists());
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-local'")
+                .fetch_one(&pool)
+                .await
+                .expect("track count");
+        assert_eq!(exists, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_track_no_remote_holders_does_not_report_remote_deletion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x2Au8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("blocked.wav");
+        std::fs::create_dir(&file).expect("create blocking directory");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let body = r#"{"id":"","tracks":[]}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[format!(
+                "tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"
+            )],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let err = crate::db::library::delete_track(
+            &DatabasePool::Sqlite(pool.clone()),
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("local unlink failure must fail");
+        assert_ne!(err.code(), crate::error::CODE_PARTIAL_DELETION);
+        assert!(!err.to_string().contains("remote deletion succeeded"));
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+        server.abort();
+    }
+
+    async fn spawn_tawai_delete_peer(
+        track_id: &'static str,
+        delete_status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task_requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = task_requests.clone();
+                let delete_status = delete_status.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let request_line = head.lines().next().unwrap_or("");
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    requests.lock().unwrap().push(format!("{method} {target}"));
+                    let (status, reason, body) = if method == "GET"
+                        && target.starts_with("/api/tawai/library/tracks/by-source/")
+                    {
+                        (
+                            200,
+                            "OK",
+                            serde_json::json!({"id": "", "tracks": [{"id": track_id}]}).to_string(),
+                        )
+                    } else if method == "DELETE" && target.starts_with("/api/tawai/library/tracks/")
+                    {
+                        let status = delete_status.load(std::sync::atomic::Ordering::SeqCst);
+                        let reason = if status == 200 {
+                            "OK"
+                        } else {
+                            "Internal Server Error"
+                        };
+                        (
+                            status,
+                            reason,
+                            if status == 200 {
+                                String::new()
+                            } else {
+                                r#"{"error":"peer unavailable"}"#.to_string()
+                            },
+                        )
+                    } else {
+                        (404, "Not Found", "{}".to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            format!("tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"),
+            requests,
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_track_reports_partial_deletion_when_later_tawai_peer_fails() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x37u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+
+        let first_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let second_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let (first_url, first_requests) = spawn_tawai_delete_peer("track-peer", first_status).await;
+        let (second_url, _) = spawn_tawai_delete_peer("track-peer", second_status.clone()).await;
+
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[first_url, second_url],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let err = crate::db::library::delete_track(
+            &delete_pool,
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("later peer failure must report partial deletion");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
+        let message = err.to_string();
+        assert!(message.contains("Partial deletion"));
+        assert!(message.contains("peer unavailable"));
+        assert!(!message.contains("local cleanup failed"));
+        assert!(
+            first_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("DELETE "))
+        );
+        assert!(file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+
+        second_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        crate::db::library::delete_track(
+            &delete_pool,
+            &reqwest::Client::new(),
+            "owner-1",
+            "track-peer",
+            Some(&source_id),
+            true,
+            &mk,
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect("retry after peer recovery must complete");
+        assert!(!file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_track_releases_guard_during_peer_delete_and_revalidates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x35u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let file = file_dir.path().join("backup.wav");
+        std::fs::write(&file, b"backup").expect("write backup");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let (delete_started_tx, delete_started_rx) = tokio::sync::oneshot::channel();
+        let (release_delete_tx, release_delete_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut delete_started_tx = Some(delete_started_tx);
+            let mut release_delete_rx = Some(release_delete_rx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let request_line = head.lines().next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let (status, reason, body) = if method == "GET"
+                    && target.starts_with("/api/tawai/library/tracks/by-source/")
+                {
+                    (
+                        200,
+                        "OK",
+                        r#"{"id":"","tracks":[{"id":"track-peer"}]}"#.to_string(),
+                    )
+                } else if method == "DELETE" && target.starts_with("/api/tawai/library/tracks/") {
+                    if let Some(tx) = delete_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_delete_rx.take() {
+                        let _ = rx.await;
+                    }
+                    (200, "OK", String::new())
+                } else {
+                    (404, "Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[format!(
+                "tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"
+            )],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x35u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-peer",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), delete_started_rx)
+            .await
+            .expect("peer DELETE started")
+            .expect("peer DELETE signal");
+
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::db::library_source::lock_source_mutation(&source_id),
+        )
+        .await
+        .expect("source guard must be released during peer DELETE");
+        sqlx::query("UPDATE library_sources SET rules = ? WHERE id = ?")
+            .bind(r#"{"read_only":true}"#)
+            .bind(&source_id)
+            .execute(&pool)
+            .await
+            .expect("mark source read-only");
+        drop(guard);
+        let _ = release_delete_tx.send(());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("read-only transition must reject local delete");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
+        assert!(err.to_string().contains("Partial deletion"));
+        assert!(err.to_string().contains("read-only"));
+        assert!(file.exists());
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE id = 'track-peer'")
+            .fetch_one(&pool)
+            .await
+            .expect("track count");
+        assert_eq!(exists, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_track_preserves_replacement_created_during_peer_delete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = crate::utils::master_key::key_for_test([0x36u8; 32]);
+        let file_dir = tempfile::tempdir().expect("file dir");
+        let old_file = file_dir.path().join("backup.wav");
+        let new_file = file_dir.path().join("restored.wav");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let port = listener.local_addr().expect("peer addr").port();
+        let (delete_started_tx, delete_started_rx) = tokio::sync::oneshot::channel();
+        let (release_delete_tx, release_delete_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut delete_started_tx = Some(delete_started_tx);
+            let mut release_delete_rx = Some(release_delete_rx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let request_line = head.lines().next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let (status, reason, body) = if method == "GET"
+                    && target.starts_with("/api/tawai/library/tracks/by-source/")
+                {
+                    (
+                        200,
+                        "OK",
+                        r#"{"id":"","tracks":[{"id":"track-peer"}]}"#.to_string(),
+                    )
+                } else if method == "DELETE" && target.starts_with("/api/tawai/library/tracks/") {
+                    if let Some(tx) = delete_started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_delete_rx.take() {
+                        let _ = rx.await;
+                    }
+                    (200, "OK", String::new())
+                } else {
+                    (404, "Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let source_id = crate::db::library_source::add_source(
+            &DatabasePool::Sqlite(pool.clone()),
+            "owner-1",
+            &[format!(
+                "tawai://127.0.0.1:{port}@secret?source_id=shared&scheme=http"
+            )],
+            "Tawai",
+            "tawai",
+            "all",
+            &crate::libsources::rule::SourceRules::defaults_for("tawai"),
+            &mk,
+        )
+        .await
+        .expect("add tawai source");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Track', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(old_file.to_string_lossy().as_ref())
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert tawai track");
+
+        let delete_pool = DatabasePool::Sqlite(pool.clone());
+        let delete_source_id = source_id.clone();
+        let delete_task = tokio::spawn(async move {
+            let delete_mk = crate::utils::master_key::key_for_test([0x36u8; 32]);
+            crate::db::library::delete_track(
+                &delete_pool,
+                &reqwest::Client::new(),
+                "owner-1",
+                "track-peer",
+                Some(&delete_source_id),
+                true,
+                &delete_mk,
+                std::sync::Weak::new(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), delete_started_rx)
+            .await
+            .expect("peer DELETE started")
+            .expect("peer DELETE signal");
+
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::db::library_source::lock_source_mutation(&source_id),
+        )
+        .await
+        .expect("source guard must be released during peer DELETE");
+        std::fs::write(&new_file, b"restored").expect("write restored backup");
+        let new_file_path = new_file.to_string_lossy().to_string();
+        sqlx::query("DELETE FROM tracks WHERE id = 'track-peer'")
+            .execute(&pool)
+            .await
+            .expect("remove stale track row");
+        sqlx::query(
+            "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-peer', 'Restored', 'al-1', 'ar-1', ?, ?)",
+        )
+        .bind(&new_file_path)
+        .bind(&source_id)
+        .execute(&pool)
+        .await
+        .expect("insert replacement track row");
+        drop(guard);
+        let _ = release_delete_tx.send(());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete timed out")
+            .expect("delete task panicked");
+        let err = result.expect_err("replacement during peer delete must be preserved");
+        assert_eq!(err.kind(), nadeko_core::error::ErrorKind::Internal);
+        assert_eq!(err.code(), crate::error::CODE_PARTIAL_DELETION);
+        assert!(err.to_string().contains("replaced"));
+        assert!(new_file.exists());
+        let stored_path: Option<String> =
+            sqlx::query_scalar("SELECT file_path FROM tracks WHERE id = 'track-peer'")
+                .fetch_optional(&pool)
+                .await
+                .expect("replacement track path");
+        assert_eq!(stored_path.as_deref(), Some(new_file_path.as_str()));
+        server.abort();
+    }
 }

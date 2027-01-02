@@ -197,14 +197,16 @@ async fn get_library_stats_sq(pool: &SqlitePool, naming_pattern: &str) -> Result
     let naming_conformity_pct = if !naming_pattern.is_empty() && total_tracks > 0 {
         let pattern = naming_pattern;
         let rows = sqlx::query(
-            r#"SELECT t.id AS track_id, t.file_path, t.title,
+            r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
                       COALESCE(ar.name, '') AS artist_name,
                       COALESCE(aa.name, '') AS album_artist,
                       COALESCE(a.title, '') AS album_title,
                       t.track_num, t.disc_num, a.date, a.disambiguation, a.total_discs,
                       ls.urls AS source_urls,
+                      ls.source_type AS source_type,
                       COALESCE(ls.owner_id, '') AS source_owner_id,
                       COALESCE(ls.access_rule, '') AS source_access_rule,
+                      COALESCE(ls.rules, '{}') AS source_rules,
                       COALESCE((SELECT GROUP_CONCAT(ta2.name, '||') FROM track_artists ta1 JOIN artists ta2 ON ta1.artist_id = ta2.id WHERE ta1.track_id = t.id), '') AS track_artists,
                       COALESCE((SELECT GROUP_CONCAT(aa2.name, '||') FROM album_artists aa1 JOIN artists aa2 ON aa1.artist_id = aa2.id WHERE aa1.album_id = a.id), '') AS album_artists,
                       COALESCE((SELECT GROUP_CONCAT(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id), '') AS genres,
@@ -592,14 +594,16 @@ async fn get_library_stats_pg(pool: &sqlx::PgPool, naming_pattern: &str) -> Resu
     let naming_conformity_pct = if !naming_pattern.is_empty() && total_tracks > 0 {
         let pattern = naming_pattern;
         let rows = sqlx::query(
-            r#"SELECT t.id AS track_id, t.file_path, t.title,
+            r#"SELECT t.id AS track_id, t.source_id, t.file_path, t.title,
                       COALESCE(ar.name, '') AS artist_name,
                       COALESCE(aa.name, '') AS album_artist,
                       COALESCE(a.title, '') AS album_title,
                       t.track_num, t.disc_num, a.date, a.disambiguation, a.total_discs,
                       ls.urls::text AS source_urls,
+                      ls.source_type AS source_type,
                       COALESCE(ls.owner_id, '') AS source_owner_id,
                       COALESCE(ls.access_rule, '') AS source_access_rule,
+                      COALESCE(ls.rules, '{}') AS source_rules,
                       COALESCE((SELECT string_agg(ta2.name, '||') FROM track_artists ta1 JOIN artists ta2 ON ta1.artist_id = ta2.id WHERE ta1.track_id = t.id), '') AS track_artists,
                       COALESCE((SELECT string_agg(aa2.name, '||') FROM album_artists aa1 JOIN artists aa2 ON aa1.artist_id = aa2.id WHERE aa1.album_id = a.id), '') AS album_artists,
                       COALESCE((SELECT string_agg(g.name, '||') FROM track_genres tg JOIN genres g ON tg.genre_id = g.id WHERE tg.track_id = t.id), '') AS genres,

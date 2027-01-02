@@ -69,11 +69,14 @@ use security::SecurityModifier;
         tawai::library::identify::edit::handle_read_file_tags_bytes,
         tawai::library::identify::edit::handle_write_file_tags_bytes,
         tawai::library::sources::test::handle_test_source,
+        tawai::library::sources::update::handle_update_source,
         tawai::identify::mb::track::handle_fingerprint_track,
         tawai::library::scan::source::handle_scan_source,
     ),
     components(
         schemas(
+            tawai_core::libsources::rule::SourceRulesPatch,
+            tawai_core::signals::library::UpdateLibrarySourceRequest,
             tawai_core::signals::tools::GetLibraryStatsRequest,
             tawai_core::signals::tools::GetLibraryStatsResponse,
             tawai_core::signals::tools::LibraryStats,

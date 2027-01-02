@@ -83,38 +83,18 @@ pub async fn handle_download_create(context: Arc<AppContext>) {
                 Some(key) => key,
                 None => continue,
             };
-            let result = if let Some(parser) = tawai_core::libsources::get_parser(
-                &source_type,
-                context.client().clone(),
+            let result = tawai_core::libsources::recommendation::download(
+                pool,
+                &url,
+                &dest,
+                context.client(),
+                &cfg,
+                &user_id,
+                msg.extra.as_deref(),
+                &mk,
                 Arc::downgrade(&context),
-            ) {
-                parser
-                    .download(
-                        pool,
-                        &url,
-                        &dest,
-                        context.client(),
-                        &cfg,
-                        &user_id,
-                        msg.extra.as_deref(),
-                        &mk,
-                        Arc::downgrade(&context),
-                    )
-                    .await
-            } else {
-                tawai_core::libsources::recommendation::download(
-                    pool,
-                    &url,
-                    &dest,
-                    context.client(),
-                    &cfg,
-                    &user_id,
-                    msg.extra.as_deref(),
-                    &mk,
-                    Arc::downgrade(&context),
-                )
-                .await
-            };
+            )
+            .await;
             match result {
                 Ok(download_id) => {
                     signals::download::DownloadCreateResponse {

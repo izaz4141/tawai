@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS library_sources (
     last_sync_at TIMESTAMPTZ,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     access_rule TEXT NOT NULL DEFAULT 'all',
+    rules TEXT NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -72,6 +73,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_tracks_file_path ON tracks(file_path);
 
 CREATE TABLE IF NOT EXISTS genres (
     id TEXT PRIMARY KEY,

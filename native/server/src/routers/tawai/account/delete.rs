@@ -3,8 +3,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use nadeko_core::error::ErrorKind;
+use nadeko_server::error::status_code;
 use tawai_core::signals::account::{DeleteAccountRequest, DeleteAccountResponse};
-use tawai_core::utils::account::{AccountError, delete_user};
+use tawai_core::utils::account::delete_user;
 
 #[utoipa::path(
     post,
@@ -32,27 +34,9 @@ pub async fn handle_delete_account(
 
     match delete_user(&db, &mk, &payload).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(e) => match e.downcast_ref::<AccountError>() {
-            Some(AccountError::Unauthorized) => (
-                StatusCode::UNAUTHORIZED,
-                Json(DeleteAccountResponse {
-                    id: payload.id,
-                    success: false,
-                    username: payload.target_username,
-                }),
-            )
-                .into_response(),
-            Some(AccountError::NotFound) => (
-                StatusCode::NOT_FOUND,
-                Json(DeleteAccountResponse {
-                    id: payload.id,
-                    success: false,
-                    username: payload.target_username,
-                }),
-            )
-                .into_response(),
-            Some(AccountError::BadRequest) => (
-                StatusCode::BAD_REQUEST,
+        Err(e) => match e.kind() {
+            ErrorKind::Unauthorized | ErrorKind::NotFound | ErrorKind::BadRequest => (
+                status_code(e.kind()),
                 Json(DeleteAccountResponse {
                     id: payload.id,
                     success: false,

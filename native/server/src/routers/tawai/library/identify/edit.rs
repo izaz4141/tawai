@@ -1,13 +1,12 @@
 use axum::{
     Json,
-    extract::{Multipart, State},
+    extract::{Extension, Multipart, State},
     http::StatusCode,
     response::IntoResponse,
 };
 
 use tawai_core::{
     audio,
-    db::library,
     signals::metadata::{
         ReadFileTagsBytesRequest, ReadFileTagsRequest, ReadFileTagsResponse,
         WriteFileTagsBytesRequest, WriteFileTagsBytesResponse, WriteFileTagsRequest,
@@ -64,10 +63,29 @@ pub async fn handle_read_file_tags(
 )]
 pub async fn handle_write_file_tags(
     state: State<SharedState>,
+    Extension(user_id): Extension<String>,
     Json(body): Json<WriteFileTagsRequest>,
 ) -> impl IntoResponse {
-    let path = std::path::PathBuf::from(&body.path);
+    let id = body.id.clone();
+    let path = body.path.clone();
     let sync_database = body.sync_database;
+    let clear_cover = body.clear_cover;
+    let skip_mirror = body.skip_mirror;
+
+    let current = match state.current_user(&user_id).await {
+        Ok(current) => current,
+        Err(e) => {
+            return (
+                nadeko_server::error::status_code(e.kind()),
+                Json(WriteFileTagsResponse {
+                    id,
+                    success: false,
+                    error: Some(e.to_string()),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let tag = audio::tags::AudioTag {
         title: body.title,
@@ -104,87 +122,37 @@ pub async fn handle_write_file_tags(
         ..Default::default()
     };
 
-    match audio::tags::write_audio_tags(
+    match tawai_core::tools::tagging::write_file_tags(
+        current.db.pool(),
+        &current.mk,
+        state.context.client(),
+        std::path::Path::new(&path),
         &path,
         &tag,
-        audio::tags::TagWritePolicy::replace(body.clear_cover),
-    ) {
-        Ok(()) => {
-            let db = state.context.db().await;
-            // Mirror the edit to the remote tawai source (best-effort).
-            if let Ok(mk) = state.master_key()
-                && let Err(e) = tawai_core::libsources::tawai::mirror_tag_write(
-                    db.pool(),
-                    &path.to_string_lossy(),
-                    &tag,
-                    body.clear_cover,
-                    state.context.client(),
-                    &mk,
-                )
-                .await
-            {
-                tawai_core::utils::logger::warn(&format!("tawai tag mirror failed: {e}"));
-            }
-            // Reflect the edit in this library's row so it does not wait for a
-            // rescan. Best-effort: the write already succeeded.
-            let sync_ok = if sync_database {
-                match library::sync_track_tags_by_file_path(
-                    db.pool(),
-                    &body.path,
-                    &tag,
-                    body.clear_cover,
-                )
-                .await
-                {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tawai_core::utils::logger::warn(&format!(
-                            "failed to sync library row after tag write for {}: {e}",
-                            body.path
-                        ));
-                        false
-                    }
-                }
-            } else {
-                true
-            };
-            // Writing tags rewrote the file's bytes, so the stored SHA-256 is
-            // now stale. Refresh it only once the row's tag metadata is in
-            // place (or when DB sync is disabled), so a failed sync leaves the
-            // row in its prior, self-consistent state instead of pairing stale
-            // tags with a fresh hash.
-            if sync_ok {
-                if let Ok(hash) = tawai_core::libsources::local::hash_file(&path) {
-                    if let Err(e) =
-                        library::update_file_hash_by_path(db.pool(), &path.to_string_lossy(), &hash)
-                            .await
-                    {
-                        tawai_core::utils::logger::warn(&format!(
-                            "failed to update stored file_hash after tag write for {}: {}",
-                            path.display(),
-                            e
-                        ));
-                    }
-                } else {
-                    tawai_core::utils::logger::warn(&format!(
-                        "failed to compute file_hash after tag write for {}",
-                        path.display()
-                    ));
-                }
-            }
-            Json(WriteFileTagsResponse {
-                id: body.id,
-                success: true,
-                error: None,
-            })
-            .into_response()
-        }
+        tawai_core::tools::tagging::WriteFileTagsOptions {
+            sync_database,
+            clear_cover,
+            skip_mirror,
+            access: tawai_core::tools::tagging::TagWriteAccess::User {
+                user_id: &current.user.id,
+                role: &current.user.role,
+            },
+        },
+    )
+    .await
+    {
+        Ok(()) => Json(WriteFileTagsResponse {
+            id,
+            success: true,
+            error: None,
+        })
+        .into_response(),
         Err(e) => {
-            tawai_core::utils::logger::error(&format!("write_audio_tags failed: {e}"));
+            tawai_core::utils::logger::error(&format!("write file tags failed: {e}"));
             (
-                StatusCode::BAD_REQUEST,
+                nadeko_server::error::status_code(e.kind()),
                 Json(WriteFileTagsResponse {
-                    id: body.id,
+                    id,
                     success: false,
                     error: Some(e.to_string()),
                 }),

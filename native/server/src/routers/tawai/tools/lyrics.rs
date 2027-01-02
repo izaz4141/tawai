@@ -45,18 +45,29 @@ pub async fn handle_write_track_lyrics(
     Json(body): Json<WriteTrackLyricsRequest>,
 ) -> impl IntoResponse {
     let db = state.context.db().await;
-    match tawai_core::tools::lyrics::write_track_lyrics(db.pool(), &body.track_id, &body.lyrics)
-        .await
+    let mk = match state.master_key() {
+        Ok(key) => key,
+        Err(status) => return status.into_response(),
+    };
+    match tawai_core::tools::lyrics::write_track_lyrics(
+        db.pool(),
+        &body.track_id,
+        &body.lyrics,
+        &mk,
+    )
+    .await
     {
         Ok(result) => Json(WriteTrackLyricsResponse {
             id: body.id,
             success: result.success,
             error: result.error,
-        }),
+        })
+        .into_response(),
         Err(e) => Json(WriteTrackLyricsResponse {
             id: body.id,
             success: false,
             error: Some(e.to_string()),
-        }),
+        })
+        .into_response(),
     }
 }

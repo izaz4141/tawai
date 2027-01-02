@@ -126,6 +126,12 @@ class APIService {
     Object? body,
   }) => _authed((h) => http.delete(url, headers: h, body: body), headers);
 
+  Future<http.Response> _patch(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) => _authed((h) => http.patch(url, headers: h, body: body), headers);
+
   Future<http.Response> _sendMultipart(
     http.MultipartRequest Function() build,
   ) async {
@@ -2365,6 +2371,30 @@ class APIService {
   // Library Sources (remote)
   // ---------------------------------------------------------------------------
 
+  SourceRulesInfo _sourceRulesFromJson(dynamic raw) {
+    final m = raw is Map<String, dynamic> ? raw : const <String, dynamic>{};
+    return SourceRulesInfo(
+      recordHistory: m['record_history'] as bool? ?? true,
+      scrobble: m['scrobble'] as bool? ?? true,
+      nowPlaying: m['now_playing'] as bool? ?? true,
+      readOnly: m['read_only'] as bool? ?? false,
+      propagateDeletes: m['propagate_deletes'] as bool? ?? true,
+      autoScan: m['auto_scan'] as bool? ?? true,
+    );
+  }
+
+  Map<String, dynamic> _sourceRulesPatchToJson(SourceRulesPatchInfo patch) {
+    return {
+      if (patch.recordHistory != null) 'record_history': patch.recordHistory,
+      if (patch.scrobble != null) 'scrobble': patch.scrobble,
+      if (patch.nowPlaying != null) 'now_playing': patch.nowPlaying,
+      if (patch.readOnly != null) 'read_only': patch.readOnly,
+      if (patch.propagateDeletes != null)
+        'propagate_deletes': patch.propagateDeletes,
+      if (patch.autoScan != null) 'auto_scan': patch.autoScan,
+    };
+  }
+
   Future<List<LibrarySourceInfo>> listLibrarySources() async {
     try {
       final response = await _get(
@@ -2384,6 +2414,7 @@ class APIService {
             lastSyncAt: m['last_sync_at'] as String?,
             ownerId: m['owner_id'] as String,
             accessRule: m['access_rule'] as String,
+            rules: _sourceRulesFromJson(m['rules']),
             createdAt: m['created_at'] as String,
             updatedAt: m['updated_at'] as String,
           );
@@ -2414,6 +2445,7 @@ class APIService {
             lastSyncAt: m['last_sync_at'] as String?,
             ownerId: m['owner_id'] as String,
             accessRule: m['access_rule'] as String,
+            rules: _sourceRulesFromJson(m['rules']),
             createdAt: m['created_at'] as String,
             updatedAt: m['updated_at'] as String,
           );
@@ -2428,8 +2460,10 @@ class APIService {
   Future<({String sourceId, bool success})> addLibrarySource(
     List<String> urls,
     String name,
-    String sourceType,
-  ) async {
+    String sourceType, {
+    String accessRule = 'all',
+    SourceRulesPatchInfo? rules,
+  }) async {
     try {
       final response = await _post(
         Uri.parse('$baseUrl/api/tawai/library/sources'),
@@ -2440,6 +2474,8 @@ class APIService {
           'urls': urls,
           'name': name,
           'source_type': sourceType,
+          'access_rule': accessRule,
+          if (rules != null) 'rules': _sourceRulesPatchToJson(rules),
         }),
       );
       if (response.statusCode == 200) {
@@ -2462,6 +2498,29 @@ class APIService {
       return response.statusCode == 200;
     } catch (e) {
       log("Error removing library source: $e", level: LogLevel.error);
+      return false;
+    }
+  }
+
+  Future<bool> updateLibrarySource(
+    String sourceId, {
+    String? name,
+    String? accessRule,
+    SourceRulesPatchInfo? rules,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (name != null) body['name'] = name;
+      if (accessRule != null) body['access_rule'] = accessRule;
+      if (rules != null) body['rules'] = _sourceRulesPatchToJson(rules);
+      final response = await _patch(
+        Uri.parse('$baseUrl/api/tawai/library/sources/$sourceId'),
+        headers: _authHeaders(extra: {'Content-Type': 'application/json'}),
+        body: jsonEncode(body),
+      );
+      return response.statusCode == 200;
+    } catch (e) {
+      log("Error updating library source: $e", level: LogLevel.error);
       return false;
     }
   }

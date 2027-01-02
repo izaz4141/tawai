@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::db::{database::DatabasePool, library, library_source};
 use crate::dclient::nadekodon::resolve_audio_format;
 use crate::discovery::listenbrainz;
 use crate::metadata::musicbrainz;
-use crate::signals::library::TrackInfo;
+use crate::signals::library::{LibrarySourceInfo, TrackInfo};
 use crate::signals::metadata::RecordingInfo;
 use crate::tools::duplicates;
 use crate::tools::rename::dest_from_root;
@@ -145,23 +146,6 @@ impl RecommendationSource {
 
 // ── SourceParser integration ──────────────────────────────────────────────
 
-/// Enumerate existing recommendation track paths from the database.
-pub async fn enumerate_paths(
-    pool: &DatabasePool,
-    source: &RecommendationSource,
-    master_key: &KeyBytes,
-) -> Result<Vec<String>> {
-    let all_sources = library_source::list_all_sources(pool, master_key).await?;
-    let source_id = all_sources
-        .iter()
-        .find(|s| s.source_type == source.source_type)
-        .map(|s| s.id.as_str())
-        .ok_or_else(|| anyhow::anyhow!("source not found for {}", source.source_type))?;
-
-    let tracks = library::list_tracks_by_source(pool, source_id).await?;
-    Ok(tracks.into_iter().map(|t| t.file_path).collect())
-}
-
 /// Resolve a playable stream URL for a recommendation track via nadekodon (yt-dlp).
 pub async fn resolve_stream_url(
     pool: &DatabasePool,
@@ -189,8 +173,248 @@ pub async fn resolve_stream_url(
 }
 
 /// Delete a recommendation track from the library.
-pub async fn delete(pool: &DatabasePool, file_path: &str) -> Result<()> {
-    library::delete_track_by_file_path(pool, file_path).await
+pub async fn delete(
+    pool: &DatabasePool,
+    track_id: Option<&str>,
+    source_id: Option<&str>,
+    file_path: &str,
+) -> Result<()> {
+    match (track_id, source_id) {
+        (Some(track_id), Some(source_id)) => {
+            library::delete_track_by_id_in_source(pool, track_id, source_id).await
+        }
+        (Some(track_id), None) => library::delete_track_by_id(pool, track_id).await,
+        _ => library::delete_track_by_file_path(pool, file_path).await,
+    }
+}
+
+pub(crate) fn resolve_download_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        anyhow::bail!("destination path must be absolute: {}", path.display());
+    }
+
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut end = components.len();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canonical_base = loop {
+        if end == 0 {
+            anyhow::bail!("failed to resolve destination path: {}", path.display());
+        }
+        let prefix: PathBuf = components[..end].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => break resolved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match &components[end - 1] {
+            Component::Normal(name) => suffix.push(name.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                anyhow::bail!("destination path must not contain '..': {}", path.display());
+            }
+            _ => anyhow::bail!("failed to resolve destination path: {}", path.display()),
+        }
+        end -= 1;
+    };
+
+    let mut resolved = canonical_base;
+    for name in suffix.into_iter().rev() {
+        resolved.push(&name);
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "destination path must not contain symlink components: {}",
+                    resolved.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn match_download_source<'a>(
+    sources: &'a [LibrarySourceInfo],
+    dest: &Path,
+    user_id: &str,
+    role: &str,
+) -> Vec<(&'a LibrarySourceInfo, PathBuf)> {
+    let mut best_specificity: Option<usize> = None;
+    let mut top_matches: Vec<(&LibrarySourceInfo, PathBuf)> = Vec::new();
+    for source in sources {
+        for url in &source.urls {
+            if source.source_type == "tawai" && url.starts_with("tawai://") {
+                continue;
+            }
+            let Ok(root) = resolve_download_path(Path::new(url)) else {
+                continue;
+            };
+            if dest != root && !dest.starts_with(&root) {
+                continue;
+            }
+            let specificity = root.components().count();
+            match best_specificity {
+                Some(current) if specificity < current => continue,
+                Some(current) if specificity == current => {
+                    if !top_matches
+                        .iter()
+                        .any(|(matched, _)| matched.id == source.id)
+                    {
+                        top_matches.push((source, root));
+                    }
+                }
+                _ => {
+                    best_specificity = Some(specificity);
+                    top_matches.clear();
+                    top_matches.push((source, root));
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    top_matches
+        .into_iter()
+        .filter(|(source, _)| {
+            library_source::can_access_source(&source.owner_id, user_id, role, &source.access_rule)
+                && source.rules.is_editable(&source.source_type)
+        })
+        .filter(|(source, _)| seen.insert(source.id.as_str()))
+        .collect()
+}
+
+fn path_in_source(source: &LibrarySourceInfo, path: &Path) -> bool {
+    source.urls.iter().any(|url| {
+        if source.source_type == "tawai" && url.starts_with("tawai://") {
+            return false;
+        }
+        let Ok(root) = resolve_download_path(Path::new(url)) else {
+            return false;
+        };
+        path == root || path.starts_with(&root)
+    })
+}
+
+async fn replace_from_copy(staged: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = tempfile::Builder::new()
+        .prefix(".tawai-recommendation-copy-")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    tokio::fs::copy(staged, &temp_path).await?;
+    tokio::fs::rename(&temp_path, dest).await?;
+    Ok(())
+}
+
+async fn move_staged_file(staged: &Path, dest: &Path) -> Result<()> {
+    match tokio::fs::rename(staged, dest).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            replace_from_copy(staged, dest).await?;
+            if let Err(e) = tokio::fs::remove_file(staged).await {
+                return Err(e.into());
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn validate_download_destination(
+    pool: &DatabasePool,
+    current: &LibrarySourceInfo,
+    resolved_final: &Path,
+    user_id: &str,
+    role: &str,
+    master_key: &KeyBytes,
+) -> Result<()> {
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let matches = match_download_source(&sources, resolved_final, user_id, role);
+    let Some((matched, _)) = matches.first() else {
+        anyhow::bail!(
+            "download destination is not in an accessible editable library source: {}",
+            resolved_final.display()
+        );
+    };
+    if !matches
+        .iter()
+        .any(|(candidate, _)| candidate.id == current.id)
+    {
+        anyhow::bail!(
+            "download destination source changed from '{}' to '{}': {}",
+            current.name,
+            matched.name,
+            resolved_final.display()
+        );
+    }
+    Ok(())
+}
+
+async fn commit_staged_download(
+    pool: &DatabasePool,
+    source: &LibrarySourceInfo,
+    user_id: &str,
+    role: &str,
+    master_key: &KeyBytes,
+    staged_path: &Path,
+    final_path: &Path,
+) -> Result<(library_source::SourceMutationGuard, PathBuf)> {
+    let guard = library_source::authorize_source_mutation(
+        pool,
+        source,
+        user_id,
+        master_key,
+        library_source::SourceAccessMode::Write,
+    )
+    .await?
+    .into_guard();
+    let current = guard.source();
+    if !current.rules.is_editable(&current.source_type) {
+        anyhow::bail!(
+            "download destination source '{}' is not editable",
+            current.name
+        );
+    }
+
+    let resolved_final = resolve_download_path(final_path)?;
+    if !path_in_source(current, &resolved_final) {
+        anyhow::bail!(
+            "download destination escapes library source '{}': {}",
+            current.name,
+            resolved_final.display()
+        );
+    }
+    validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
+        .await?;
+    if let Some(parent) = resolved_final.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let resolved_final = resolve_download_path(&resolved_final)?;
+    if !path_in_source(current, &resolved_final) {
+        anyhow::bail!(
+            "download destination escapes library source '{}': {}",
+            current.name,
+            resolved_final.display()
+        );
+    }
+    validate_download_destination(pool, current, &resolved_final, user_id, role, master_key)
+        .await?;
+    let _occupied_guard = library_source::ensure_occupied_destination_writable(
+        pool,
+        &resolved_final,
+        user_id,
+        role,
+        master_key,
+    )
+    .await?;
+
+    move_staged_file(staged_path, &resolved_final).await?;
+    Ok((guard, resolved_final))
 }
 
 /// Download a recommendation track: resolve the single direct audio URL via
@@ -215,6 +439,11 @@ pub async fn download(
     master_key: &KeyBytes,
     context: Weak<AppContext>,
 ) -> Result<String> {
+    if user_id.trim().is_empty() {
+        anyhow::bail!("authenticated user id is required");
+    }
+    let account = crate::db::account::get_user_by_id(pool, user_id, master_key).await?;
+
     let track = match library::lookup_track_by_file_path(pool, file_path).await? {
         Some(track) => track,
         None => parse_extra_track(file_path, extra)
@@ -223,19 +452,13 @@ pub async fn download(
 
     // The destination must be an editable library source root — we cannot place
     // downloaded files onto jellyfin or recommendation sources.
-    let dest = Path::new(dest_path);
-    let editable_sources = library_source::list_all_sources(pool, master_key).await?;
-    let local_source = editable_sources.iter().find(|s| {
-        crate::libsources::is_editable(&s.source_type)
-            && s.urls.iter().any(|u| {
-                if s.source_type == "tawai" && u.starts_with("tawai://") {
-                    return false;
-                }
-                let root = Path::new(u);
-                dest == root || dest.starts_with(root)
-            })
-    });
-    let Some(local_source) = local_source else {
+    let dest = resolve_download_path(Path::new(dest_path))?;
+    let sources = library_source::list_all_sources(pool, master_key).await?;
+    let Some((local_source, resolved_root)) =
+        match_download_source(&sources, &dest, &account.id, &account.role)
+            .into_iter()
+            .next()
+    else {
         anyhow::bail!("destination must be an editable library source: {dest_path}");
     };
 
@@ -253,11 +476,30 @@ pub async fn download(
     } else {
         &format.ext
     };
-    let final_path = dest_from_root(dest_path, &pattern, &tag, ext, &fallback_stem);
-
-    if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let final_path = resolve_download_path(&dest_from_root(
+        dest_path,
+        &pattern,
+        &tag,
+        ext,
+        &fallback_stem,
+    ))?;
+    if final_path != resolved_root && !final_path.starts_with(&resolved_root) {
+        anyhow::bail!(
+            "download destination escapes library source '{}': {}",
+            local_source.name,
+            final_path.display()
+        );
     }
+
+    let staging_dir = tempfile::Builder::new()
+        .prefix("tawai-recommendation-download-")
+        .tempdir()?;
+    let staged_path = staging_dir.path().join(
+        final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download"),
+    );
 
     let resp = client.get(&format.url).send().await?;
     if !resp.status().is_success() {
@@ -268,7 +510,7 @@ pub async fn download(
         );
     }
 
-    let mut file = tokio::fs::File::create(&final_path).await?;
+    let mut file = tokio::fs::File::create(&staged_path).await?;
     let mut stream = resp.bytes_stream();
     let mut total: u64 = 0;
     let stream_result: Result<()> = async {
@@ -282,25 +524,38 @@ pub async fn download(
     }
     .await;
     if let Err(e) = stream_result {
-        let _ = std::fs::remove_file(&final_path);
+        let _ = std::fs::remove_file(&staged_path);
         return Err(e);
     }
     if total == 0 {
-        let _ = std::fs::remove_file(&final_path);
-        anyhow::bail!("downloaded file is empty: {}", final_path.display());
+        let _ = std::fs::remove_file(&staged_path);
+        anyhow::bail!("downloaded file is empty: {}", staged_path.display());
     }
 
     if let Err(e) = crate::audio::tags::write_audio_tags(
-        &final_path,
+        &staged_path,
         &tag,
         crate::audio::tags::TagWritePolicy::patch(),
     ) {
         logger::warn(&format!(
             "failed to write tags to {}: {}",
-            final_path.display(),
+            staged_path.display(),
             e
         ));
     }
+
+    let (guard, final_path) = commit_staged_download(
+        pool,
+        local_source,
+        &account.id,
+        &account.role,
+        master_key,
+        &staged_path,
+        &final_path,
+    )
+    .await?;
+    let current_source = guard.source().clone();
+    drop(guard);
 
     let final_str = final_path.to_string_lossy().to_string();
     let fname = final_path
@@ -313,8 +568,8 @@ pub async fn download(
     // dir too — push the finished local backup up to the remote server. A
     // backup-only download is not acceptable, so remove the local file if the
     // remote import fails.
-    if local_source.source_type == "tawai" {
-        let conn = crate::libsources::tawai::pick_remote(&local_source.urls, client)
+    if current_source.source_type == "tawai" {
+        let conn = crate::libsources::tawai::pick_remote(&current_source.urls, client)
             .await
             .ok_or_else(|| anyhow::anyhow!("no reachable tawai server for destination"))?;
         let bytes = tokio::fs::read(&final_path).await?;
@@ -350,7 +605,7 @@ pub async fn download(
     let scan_result = crate::audio::scan::run_scan(
         pool,
         client.clone(),
-        std::slice::from_ref(local_source),
+        std::slice::from_ref(&current_source),
         false,
         None,
         master_key,
@@ -361,7 +616,7 @@ pub async fn download(
     if let Some(err) = scan_result.error {
         logger::warn(&format!(
             "failed to scan library source '{}' after download: {}",
-            local_source.name, err
+            current_source.name, err
         ));
     }
 
@@ -402,6 +657,7 @@ fn parse_extra_track(file_path: &str, extra: Option<&str>) -> Option<TrackInfo> 
         source_type: String::new(),
         genres: vec![],
         file_hash: None,
+        added_at: String::new(),
         sample_rate: None,
         acoust_id_fingerprint: None,
         acoust_id: None,
@@ -669,4 +925,594 @@ async fn dedup_or_insert_track(
         .ok();
 
     Some(track_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::database::DatabaseManager;
+    use crate::db::library_source::{
+        UpdateSourceOutcome, add_source, get_source_by_id, update_source,
+    };
+    use crate::libsources::rule::{SourceRules, SourceRulesPatch};
+
+    async fn sqlite_test_pool() -> (tempfile::TempDir, DatabasePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("test.db");
+        let pool = DatabaseManager::init_db(&format!("sqlite://{}", db_path.display()))
+            .await
+            .expect("init db");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, api_key, api_key_hash) VALUES ('owner-1', 'owner-1', 'x', 'x1', 'x1'), ('owner-2', 'owner-2', 'x', 'x2', 'x2')",
+            )
+            .execute(p)
+            .await
+            .expect("insert users");
+        }
+        (dir, pool)
+    }
+
+    fn test_master_key() -> KeyBytes {
+        let slot = nadeko_core::master_key::MasterKeySlot::new();
+        slot.install(
+            nadeko_core::master_key::MasterKey::from_hex(&"11".repeat(32)).expect("master key"),
+        )
+        .expect("install key");
+        slot.bytes().expect("key bytes")
+    }
+
+    #[tokio::test]
+    async fn replace_from_copy_preserves_destination_on_copy_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dest = dir.path().join("track.mp3");
+        std::fs::write(&dest, b"existing").expect("write destination");
+        let missing = dir.path().join("missing.mp3");
+
+        replace_from_copy(&missing, &dest)
+            .await
+            .expect_err("missing staged file must fail");
+
+        assert_eq!(std::fs::read(&dest).expect("read destination"), b"existing");
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect entries");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replace_from_copy_replaces_destination_only_after_copy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let staged = dir.path().join("staged.mp3");
+        let dest = dir.path().join("track.mp3");
+        std::fs::write(&staged, b"replacement").expect("write staged");
+        std::fs::write(&dest, b"existing").expect("write destination");
+
+        replace_from_copy(&staged, &dest)
+            .await
+            .expect("replace destination");
+
+        assert_eq!(
+            std::fs::read(&dest).expect("read destination"),
+            b"replacement"
+        );
+        assert!(staged.exists());
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect entries");
+        assert_eq!(entries.len(), 2);
+    }
+
+    fn source(
+        name: &str,
+        root: &Path,
+        owner_id: &str,
+        access_rule: &str,
+        read_only: bool,
+    ) -> LibrarySourceInfo {
+        LibrarySourceInfo {
+            id: name.to_string(),
+            source_type: "local".to_string(),
+            urls: vec![root.to_string_lossy().to_string()],
+            name: name.to_string(),
+            last_sync_at: None,
+            owner_id: owner_id.to_string(),
+            access_rule: access_rule.to_string(),
+            rules: SourceRules {
+                read_only,
+                ..SourceRules::defaults_for("local")
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_nonexistent_destination_from_existing_ancestor() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let dest = root.join("new").join("nested");
+        let resolved = resolve_download_path(&dest).expect("resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&root)
+                .expect("canonical root")
+                .join("new/nested")
+        );
+    }
+
+    #[test]
+    fn rejects_parent_component_in_nonexistent_tail() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("missing").join("..").join("escape");
+        assert!(resolve_download_path(&dest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_component_in_nonexistent_tail() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(temp.path().join("missing-target"), &link).expect("symlink");
+        assert!(resolve_download_path(&link.join("child")).is_err());
+    }
+
+    #[test]
+    fn matches_nonexistent_destination_against_resolved_source_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let sources = vec![source("library", &root, "owner-1", "all", false)];
+        let dest = resolve_download_path(&root.join("new")).expect("resolve dest");
+        let matches = match_download_source(&sources, &dest, "user-2", "user");
+        assert_eq!(matches.len(), 1);
+        let (matched, resolved_root) = &matches[0];
+        assert_eq!(matched.name, "library");
+        assert_eq!(
+            resolved_root,
+            &std::fs::canonicalize(&root).expect("canonical")
+        );
+    }
+
+    #[test]
+    fn equal_specificity_sources_are_all_returned() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let sources = vec![
+            source("first", &root, "owner-1", "all", false),
+            source("second", &root, "owner-2", "all", false),
+        ];
+        let dest = resolve_download_path(&root.join("new")).expect("resolve dest");
+        let matches = match_download_source(&sources, &dest, "user-2", "user");
+        assert_eq!(matches.len(), 2);
+        let ids: Vec<&str> = matches
+            .iter()
+            .map(|(source, _)| source.id.as_str())
+            .collect();
+        assert!(ids.contains(&"first"));
+        assert!(ids.contains(&"second"));
+    }
+
+    #[test]
+    fn inaccessible_nested_source_does_not_fall_through_to_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("music");
+        let child = parent.join("private");
+        std::fs::create_dir_all(&child).expect("child");
+        let sources = vec![
+            source("parent", &parent, "owner-1", "all", false),
+            source("child", &child, "owner-1", "owner", false),
+        ];
+        let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_empty());
+    }
+
+    #[test]
+    fn read_only_matched_source_does_not_fall_through_to_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("music");
+        let child = parent.join("readonly");
+        std::fs::create_dir_all(&child).expect("child");
+        let sources = vec![
+            source("parent", &parent, "owner-1", "all", false),
+            source("child", &child, "owner-1", "all", true),
+        ];
+        let dest = resolve_download_path(&child.join("new")).expect("resolve dest");
+        assert!(match_download_source(&sources, &dest, "user-2", "user").is_empty());
+    }
+
+    async fn commit_test_source(
+        pool: &DatabasePool,
+        master_key: &KeyBytes,
+        root: &Path,
+    ) -> LibrarySourceInfo {
+        let id = add_source(
+            pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Library",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            master_key,
+        )
+        .await
+        .expect("add source");
+        get_source_by_id(pool, &id, master_key)
+            .await
+            .expect("lookup source")
+            .expect("source")
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_moves_file_under_guard() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = root.join("new").join("track.mp3");
+
+        let (guard, committed) =
+            commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+                .expect("commit");
+        assert_eq!(
+            committed,
+            std::fs::canonicalize(&root)
+                .expect("canonical root")
+                .join("new/track.mp3")
+        );
+        assert_eq!(std::fs::read(&committed).expect("read final"), b"audio");
+        assert!(!staged.exists());
+        assert_eq!(guard.source().id, source.id);
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_source_made_read_only() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let outcome = update_source(
+            &pool,
+            &source.id,
+            &source.owner_id,
+            &source.created_at,
+            None,
+            None,
+            &SourceRulesPatch {
+                read_only: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update source");
+        assert_eq!(outcome, UpdateSourceOutcome::Updated);
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = root.join("new").join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("read-only source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("read-only"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_revalidates_access() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let outcome = update_source(
+            &pool,
+            &source.id,
+            &source.owner_id,
+            &source.created_at,
+            None,
+            Some("owner"),
+            &SourceRulesPatch::default(),
+        )
+        .await
+        .expect("update source");
+        assert_eq!(outcome, UpdateSourceOutcome::Updated);
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = root.join("new").join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-2",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("revoked access must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("does not have access"));
+        assert!(!final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_nested_source_added_before_commit() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("nested");
+        std::fs::create_dir_all(&nested_root).expect("nested root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Nested",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("nested source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("source changed"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_inaccessible_nested_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("private");
+        std::fs::create_dir_all(&nested_root).expect("nested root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Private",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("inaccessible nested source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("accessible editable library source"));
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_inaccessible_nested_source_without_creating_dirs() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let source = commit_test_source(&pool, &mk, &root).await;
+        let nested_root = root.join("private");
+        add_source(
+            &pool,
+            "owner-2",
+            &[nested_root.to_string_lossy().to_string()],
+            "Private",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add nested source");
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = nested_root.join("deep").join("track.mp3");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("inaccessible nested source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("accessible editable library source"));
+        assert!(!nested_root.exists());
+        assert!(!final_path.exists());
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_rejects_replacing_file_catalogued_in_inaccessible_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        let owner_source_id = add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "Owner",
+            "local",
+            "owner",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add owner source");
+        let source = commit_test_source(&pool, &mk, &root).await;
+
+        let final_path = root.join("new").join("track.mp3");
+        std::fs::create_dir_all(final_path.parent().expect("parent")).expect("parent dir");
+        let original = b"original audio";
+        std::fs::write(&final_path, original).expect("write original");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(
+                std::fs::canonicalize(&final_path)
+                    .expect("canonical destination")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .bind(&owner_source_id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"replacement").expect("write staged");
+        let err = match commit_staged_download(
+            &pool,
+            &source,
+            "owner-1",
+            "user",
+            &mk,
+            &staged,
+            &final_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("replacement in inaccessible catalogued source must reject commit"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("without write access"));
+        assert_eq!(std::fs::read(&final_path).expect("read original"), original);
+        assert!(staged.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_staged_download_accepts_equal_specificity_source() {
+        let (_db_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        add_source(
+            &pool,
+            "owner-2",
+            &[root.to_string_lossy().to_string()],
+            "Duplicate",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add duplicate source");
+        let source = commit_test_source(&pool, &mk, &root).await;
+
+        let staging_dir = tempfile::tempdir().expect("staging dir");
+        let staged = staging_dir.path().join("track.mp3");
+        std::fs::write(&staged, b"audio").expect("write staged");
+        let final_path = root.join("new").join("track.mp3");
+
+        let (guard, committed) =
+            commit_staged_download(&pool, &source, "owner-1", "user", &mk, &staged, &final_path)
+                .await
+                .expect("commit");
+        assert_eq!(
+            committed,
+            std::fs::canonicalize(&root)
+                .expect("canonical root")
+                .join("new/track.mp3")
+        );
+        assert_eq!(std::fs::read(&committed).expect("read final"), b"audio");
+        assert_eq!(guard.source().id, source.id);
+    }
 }

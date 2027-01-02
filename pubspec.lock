@@ -153,14 +153,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.0.8"
-  cupertino_icons:
-    dependency: "direct main"
-    description:
-      name: cupertino_icons
-      sha256: b7cc2390aac296c083bea762859413eb1cf5b630c70e0c7e4d831018f762a8b2
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.0.0"
   cupertino_ui:
     dependency: transitive
     description:
@@ -617,8 +609,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "v0.0.3"
-      resolved-ref: a2b52e7d31bc4cdc001e156820dd266f7b8917ad
+      ref: "v0.0.4"
+      resolved-ref: "2ef9ca6b2a50e27a1ed45bf3e9cb062e6d24fc2b"
       url: "https://github.com/izaz4141/nadeko-ui.git"
     source: git
     version: "0.1.0"
