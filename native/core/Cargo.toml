@@ -47,7 +47,7 @@ config.workspace = true
 toml.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
-ffmpeg-next.workspace = true
+axum.workspace = true
 
 [package.metadata.cargo-machete]
 ignored = ["openssl", "chromaprint-next"]
