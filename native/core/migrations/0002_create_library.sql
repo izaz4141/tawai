@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE INDEX IF NOT EXISTS idx_tracks_file_path ON tracks(file_path);
+
 CREATE TABLE IF NOT EXISTS genres (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE

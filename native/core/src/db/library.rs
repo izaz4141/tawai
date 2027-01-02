@@ -356,6 +356,26 @@ pub async fn all_track_source_keys(
 }
 
 #[tracing::instrument(
+    name = "db.library.track_source_keys_by_paths",
+    skip_all,
+    fields(db.system = pool.kind(), db.operation.name = "track_source_keys_by_paths"),
+    err
+)]
+pub async fn track_source_keys_by_paths(
+    pool: &DatabasePool,
+    file_paths: &[String],
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    match pool {
+        DatabasePool::Sqlite(p) => {
+            super::library_sq::track_source_keys_by_paths(p, file_paths).await
+        }
+        DatabasePool::Postgres(p) => {
+            super::library_pg::track_source_keys_by_paths(p, file_paths).await
+        }
+    }
+}
+
+#[tracing::instrument(
     name = "db.library.track_id_by_file_path",
     skip_all,
     fields(db.system = pool.kind(), db.operation.name = "track_id_by_file_path"),

@@ -380,8 +380,22 @@ pub async fn ensure_catalogued_paths_writable(
             std::fs::canonicalize(path).ok(),
         ));
     }
+    let mut candidates: Vec<String> = Vec::with_capacity(targets.len() * 3);
+    for (path, normalized, canonical) in &targets {
+        for candidate in [Some(path), Some(normalized), canonical.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let value = candidate.to_string_lossy().into_owned();
+            if !candidates.contains(&value) {
+                candidates.push(value);
+            }
+        }
+    }
     let mut cataloguing_source_ids: Vec<String> = Vec::new();
-    for (source_id, _track_id, file_path) in super::library::all_track_source_keys(pool).await? {
+    for (source_id, _track_id, file_path) in
+        super::library::track_source_keys_by_paths(pool, &candidates).await?
+    {
         let stored = Path::new(&file_path);
         let stored_normalized = normalize_path_for_containment(stored);
         let stored_canonical = std::fs::canonicalize(stored).ok();
@@ -1675,6 +1689,62 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("without write access"));
+    }
+
+    #[tokio::test]
+    async fn track_source_keys_by_paths_returns_only_requested_paths() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        std::fs::create_dir_all(&root).expect("music dir");
+        let matched = root.join("matched.flac").to_string_lossy().to_string();
+        let other = root.join("other.flac").to_string_lossy().to_string();
+        let source_id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Library",
+            "local",
+            "all",
+            &SourceRules::defaults_for("local"),
+            &mk,
+        )
+        .await
+        .expect("add source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            for (track_id, file_path) in [("track-1", &matched), ("track-2", &other)] {
+                sqlx::query(
+                    "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES (?, 'Track', 'al1', 'ar1', ?, ?)",
+                )
+                .bind(track_id)
+                .bind(file_path)
+                .bind(&source_id)
+                .execute(p)
+                .await
+                .expect("insert track");
+            }
+        }
+
+        let rows = super::super::library::track_source_keys_by_paths(&pool, &[matched.clone()])
+            .await
+            .expect("lookup paths");
+        assert_eq!(
+            rows,
+            vec![(source_id, "track-1".to_string(), matched.clone())]
+        );
+        let empty = super::super::library::track_source_keys_by_paths(&pool, &[])
+            .await
+            .expect("lookup empty paths");
+        assert!(empty.is_empty());
     }
 
     #[test]

@@ -753,6 +753,27 @@ pub async fn all_track_source_keys(pool: &PgPool) -> Result<Vec<(String, String,
     Ok(rows)
 }
 
+pub async fn track_source_keys_by_paths(
+    pool: &PgPool,
+    file_paths: &[String],
+) -> Result<Vec<(String, String, String)>> {
+    if file_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (1..=file_paths.len())
+        .map(|index| format!("${index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql =
+        format!("SELECT source_id, id, file_path FROM tracks WHERE file_path IN ({placeholders})");
+    let mut query = sqlx::query_as(&sql);
+    for path in file_paths {
+        query = query.bind(path);
+    }
+    let rows = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
 pub async fn track_id_by_file_path(pool: &PgPool, file_path: &str) -> Result<Option<String>> {
     let id: Option<String> = sqlx::query_scalar("SELECT id FROM tracks WHERE file_path = $1")
         .bind(file_path)

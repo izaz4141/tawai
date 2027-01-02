@@ -749,6 +749,24 @@ pub async fn all_track_source_keys(pool: &SqlitePool) -> Result<Vec<(String, Str
     Ok(rows)
 }
 
+pub async fn track_source_keys_by_paths(
+    pool: &SqlitePool,
+    file_paths: &[String],
+) -> Result<Vec<(String, String, String)>> {
+    if file_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; file_paths.len()].join(",");
+    let sql =
+        format!("SELECT source_id, id, file_path FROM tracks WHERE file_path IN ({placeholders})");
+    let mut query = sqlx::query_as(&sql);
+    for path in file_paths {
+        query = query.bind(path);
+    }
+    let rows = query.fetch_all(pool).await?;
+    Ok(rows)
+}
+
 pub async fn track_id_by_file_path(pool: &SqlitePool, file_path: &str) -> Result<Option<String>> {
     let id: Option<String> = sqlx::query_scalar("SELECT id FROM tracks WHERE file_path = ?")
         .bind(file_path)
