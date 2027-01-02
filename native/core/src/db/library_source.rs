@@ -345,6 +345,19 @@ fn normalize_path_for_containment(path: &Path) -> PathBuf {
     resolved
 }
 
+fn catalog_path_matches(file_path: &str, targets: &[(PathBuf, PathBuf, Option<PathBuf>)]) -> bool {
+    let stored = Path::new(file_path);
+    let stored_normalized = normalize_path_for_containment(stored);
+    let stored_canonical = std::fs::canonicalize(stored).ok();
+    targets.iter().any(|(path, normalized, canonical)| {
+        stored == path
+            || stored_normalized == *normalized
+            || stored_canonical
+                .as_ref()
+                .is_some_and(|stored| Some(stored) == canonical.as_ref())
+    })
+}
+
 pub struct OccupiedDestinationGuard {
     _permission_guard: OwnedMutexGuard<()>,
 }
@@ -392,21 +405,24 @@ pub async fn ensure_catalogued_paths_writable(
             }
         }
     }
+    let mut seen_track_ids: Vec<String> = Vec::new();
     let mut cataloguing_source_ids: Vec<String> = Vec::new();
-    for (source_id, _track_id, file_path) in
-        super::library::track_source_keys_by_paths(pool, &candidates).await?
-    {
-        let stored = Path::new(&file_path);
-        let stored_normalized = normalize_path_for_containment(stored);
-        let stored_canonical = std::fs::canonicalize(stored).ok();
-        let matches = targets.iter().any(|(path, normalized, canonical)| {
-            stored == path
-                || stored_normalized == *normalized
-                || stored_canonical
-                    .as_ref()
-                    .is_some_and(|stored| Some(stored) == canonical.as_ref())
-        });
-        if matches && !cataloguing_source_ids.contains(&source_id) {
+    let exact_rows = super::library::track_source_keys_by_paths(pool, &candidates).await?;
+    for (source_id, track_id, file_path) in exact_rows {
+        seen_track_ids.push(track_id);
+        if catalog_path_matches(&file_path, &targets)
+            && !cataloguing_source_ids.contains(&source_id)
+        {
+            cataloguing_source_ids.push(source_id);
+        }
+    }
+    for (source_id, track_id, file_path) in super::library::all_track_source_keys(pool).await? {
+        if seen_track_ids.contains(&track_id) {
+            continue;
+        }
+        if catalog_path_matches(&file_path, &targets)
+            && !cataloguing_source_ids.contains(&source_id)
+        {
             cataloguing_source_ids.push(source_id);
         }
     }
@@ -1688,6 +1704,60 @@ mod tests {
             Ok(_) => panic!("read-only source cataloguing old path must block move"),
             Err(err) => err,
         };
+        assert!(err.to_string().contains("without write access"));
+    }
+
+    #[tokio::test]
+    async fn catalogued_paths_guard_blocks_read_only_stored_alias() {
+        let (_dir, pool) = sqlite_test_pool().await;
+        let mk = test_master_key();
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let root = root_dir.path().join("music");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).expect("music dir");
+        let requested = root.join("track.flac");
+        std::fs::write(&requested, b"original").expect("write file");
+        let stored_alias = nested.join("..").join("track.flac");
+        let mut rules = SourceRules::defaults_for("local");
+        rules.read_only = true;
+        let source_id = add_source(
+            &pool,
+            "owner-1",
+            &[root.to_string_lossy().to_string()],
+            "Read-only alias",
+            "local",
+            "all",
+            &rules,
+            &mk,
+        )
+        .await
+        .expect("add source");
+        if let DatabasePool::Sqlite(p) = &pool {
+            sqlx::query("INSERT INTO artists (id, name) VALUES ('ar1', 'Artist')")
+                .execute(p)
+                .await
+                .expect("insert artist");
+            sqlx::query("INSERT INTO albums (id, title, artist_id) VALUES ('al1', 'Album', 'ar1')")
+                .execute(p)
+                .await
+                .expect("insert album");
+            sqlx::query(
+                "INSERT INTO tracks (id, title, album_id, artist_id, file_path, source_id) VALUES ('track-1', 'Track', 'al1', 'ar1', ?, ?)",
+            )
+            .bind(stored_alias.to_string_lossy().to_string())
+            .bind(&source_id)
+            .execute(p)
+            .await
+            .expect("insert track");
+        }
+
+        let err =
+            match ensure_catalogued_paths_writable(&pool, &[&requested], "owner-1", "user", &mk)
+                .await
+            {
+                Ok(_) => panic!("read-only source cataloguing stored alias must block replacement"),
+                Err(err) => err,
+            };
         assert!(err.to_string().contains("without write access"));
     }
 
