@@ -66,7 +66,8 @@ class PlaybackService {
   TawaiAudioHandler? audioHandler;
 
   final Lock _actionLock = Lock();
-  final Map<String, Future<SourceCache?>> _inflight = {};
+  final Map<({String trackId, String bitrate}), Future<SourceCache?>>
+  _inflight = {};
   static const int _prefetchAhead = 2;
   static const int _prefetchBehind = 2;
 
@@ -85,6 +86,7 @@ class PlaybackService {
   double _userVolume = 1.0;
   late VoidCallback _replayGainEnabledSub;
   late VoidCallback _replayGainPreampSub;
+  late VoidCallback _bitrateSub;
 
   void init() {
     JustAudioMediaKit.ensureInitialized();
@@ -119,6 +121,8 @@ class PlaybackService {
       unawaited(_applyEffectiveVolume());
     };
     SettingsManager.replayGainPreamp.addListener(_replayGainPreampSub);
+    _bitrateSub = _invalidateStaleSources;
+    SettingsManager.preferredBitrate.addListener(_bitrateSub);
   }
 
   void dispose() {
@@ -128,6 +132,7 @@ class PlaybackService {
     _bufferedSub.cancel();
     SettingsManager.replayGainEnabled.removeListener(_replayGainEnabledSub);
     SettingsManager.replayGainPreamp.removeListener(_replayGainPreampSub);
+    SettingsManager.preferredBitrate.removeListener(_bitrateSub);
     playerState.dispose();
     position.dispose();
     duration.dispose();
@@ -456,7 +461,7 @@ class PlaybackService {
       final q = queue.value;
       if (index < 0 || index >= q.items.length) return;
       final removedId = q.items[index].track.id;
-      _inflight.remove(removedId);
+      _inflight.removeWhere((key, _) => key.trackId == removedId);
       _orderedItems = [
         for (final i in _orderedItems)
           if (i.track.id != removedId) i,
@@ -687,7 +692,8 @@ class PlaybackService {
 
     var item = items[index];
     _clearStreamInfo();
-    if (item.source == null) {
+    if (item.source == null ||
+        !_sourceMatchesBitrate(item.track, item.source!)) {
       final cache = await _resolveSource(item.track);
       if (cache == null) return false;
       item = item.copyWith(source: cache);
@@ -724,31 +730,83 @@ class PlaybackService {
   }
 
   Future<SourceCache?> _resolveSource(TrackInfo track) {
-    final inflight = _inflight[track.id];
+    final bitrate = SettingsManager.preferredBitrate.value;
+    final key = (trackId: track.id, bitrate: bitrate);
+    final inflight = _inflight[key];
     if (inflight != null) return inflight;
-    final future = _fetchSource(track);
-    _inflight[track.id] = future;
+    final future = _fetchSource(track, key, bitrate);
+    _inflight[key] = future;
     return future;
   }
 
-  Future<SourceCache?> _fetchSource(TrackInfo track) async {
+  Future<SourceCache?> _fetchSource(
+    TrackInfo track,
+    ({String trackId, String bitrate}) key,
+    String bitrate,
+  ) async {
     try {
-      final bitrate = SettingsManager.preferredBitrate.value;
       final result = await BridgeService.instance.playTrack(
         track.id,
         track: track,
         bitrate: bitrate,
       );
-      _inflight.remove(track.id);
+      _inflight.remove(key);
       if (result.error != null) {
         _notifyPlaybackError(result.error!);
         return null;
       }
       return SourceCache(result.filePath, result.headers, bitrate: bitrate);
     } catch (e) {
-      _inflight.remove(track.id);
+      _inflight.remove(key);
       _notifyPlaybackError(e.toString());
       return null;
+    }
+  }
+
+  bool _sourceMatchesBitrate(TrackInfo track, SourceCache source) {
+    if (track.source == 'preview' ||
+        track.sourceType == 'preview' ||
+        track.source == 'external' ||
+        track.sourceType == 'external') {
+      return true;
+    }
+    if (!isUrl(source.filePath)) return true;
+    return source.bitrate == SettingsManager.preferredBitrate.value;
+  }
+
+  void _invalidateStaleSources() {
+    final q = queue.value;
+    var queueChanged = false;
+    final items = <QueueItem>[];
+    for (final item in q.items) {
+      final source = item.source;
+      if (source != null && !_sourceMatchesBitrate(item.track, source)) {
+        items.add(QueueItem(track: item.track));
+        queueChanged = true;
+      } else {
+        items.add(item);
+      }
+    }
+    if (queueChanged) {
+      queue.value = QueueState(items: items, currentIndex: q.currentIndex);
+    }
+
+    var orderedChanged = false;
+    final ordered = <QueueItem>[];
+    for (final item in _orderedItems) {
+      final source = item.source;
+      if (source != null && !_sourceMatchesBitrate(item.track, source)) {
+        ordered.add(QueueItem(track: item.track));
+        orderedChanged = true;
+      } else {
+        ordered.add(item);
+      }
+    }
+    if (orderedChanged) {
+      _orderedItems = ordered;
+    }
+    if (queueChanged || orderedChanged) {
+      unawaited(_prefetchWindow());
     }
   }
 
@@ -764,7 +822,10 @@ class PlaybackService {
     final newItems = List<QueueItem>.of(q.items);
     for (var i = 0; i < newItems.length; i++) {
       final item = newItems[i];
-      if (item.track.id == trackId && item.source == null) {
+      if (item.track.id == trackId &&
+          _sourceMatchesBitrate(item.track, cache) &&
+          (item.source == null ||
+              !_sourceMatchesBitrate(item.track, item.source!))) {
         newItems[i] = item.copyWith(source: cache);
         changed = true;
       }
@@ -777,7 +838,10 @@ class PlaybackService {
     final newOrdered = List<QueueItem>.of(_orderedItems);
     for (var i = 0; i < newOrdered.length; i++) {
       final item = newOrdered[i];
-      if (item.track.id == trackId && item.source == null) {
+      if (item.track.id == trackId &&
+          _sourceMatchesBitrate(item.track, cache) &&
+          (item.source == null ||
+              !_sourceMatchesBitrate(item.track, item.source!))) {
         newOrdered[i] = item.copyWith(source: cache);
         orderedChanged = true;
       }
@@ -900,7 +964,8 @@ class PlaybackService {
     final futures = <Future<void>>[];
     for (final i in targets) {
       final item = q.items[i];
-      if (item.source == null) {
+      if (item.source == null ||
+          !_sourceMatchesBitrate(item.track, item.source!)) {
         futures.add(
           _resolveSource(item.track).then((cache) {
             if (cache != null) _attachSource(item.track.id, cache);

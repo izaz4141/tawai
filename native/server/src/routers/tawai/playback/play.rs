@@ -20,19 +20,21 @@ use nadeko_server::auth::create_jwt_response;
 
 use super::{TrackAccess, user_can_read_track};
 
-/// Transcode bitrate requested by a native client, or `None` when it should
-/// receive the original file. Shared with the probe endpoint so the metadata
-/// reported to the client cannot disagree with what `/play` actually served.
-pub(crate) fn transcode_bitrate(headers: &HeaderMap, bitrate: Option<&str>) -> Option<u32> {
-    // X-API-Key marks a native client (ExoPlayer / libmpv) that can play DASH.
-    // Web clients authenticate via JWT cookie and must fall back to progressive
-    // streaming (HTML5 audio cannot play DASH).
-    let is_native = headers.contains_key("X-API-Key");
+/// Transcode bitrate requested by a DASH-capable client, or `None` when it
+/// should receive the original file. Shared with the probe endpoint so the
+/// metadata reported to the client cannot disagree with what `/play` actually
+/// served.
+pub(crate) fn transcode_bitrate(
+    headers: &HeaderMap,
+    accepts_dash: bool,
+    bitrate: Option<&str>,
+) -> Option<u32> {
+    let is_dash_capable = accepts_dash || headers.contains_key("X-API-Key");
     let bitrate_kbps = bitrate
         .filter(|b| !b.is_empty() && *b != "lossless")
         .and_then(|b| b.parse::<u32>().ok())
         .filter(|b| (DASH_MIN_BITRATE_KBPS..=DASH_MAX_BITRATE_KBPS).contains(b));
-    if is_native { bitrate_kbps } else { None }
+    if is_dash_capable { bitrate_kbps } else { None }
 }
 
 #[utoipa::path(
@@ -95,7 +97,7 @@ pub async fn handle_play_track(
         }
     }
 
-    let bitrate_kbps = transcode_bitrate(&headers, req.bitrate.as_deref());
+    let bitrate_kbps = transcode_bitrate(&headers, req.accepts_dash, req.bitrate.as_deref());
     let transcode = bitrate_kbps.is_some();
 
     let file_path = if result.file_path.starts_with("http://")
@@ -147,4 +149,44 @@ pub async fn handle_play_track(
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transcode_bitrate;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn accepts_dash_enables_transcoding_without_api_key() {
+        let headers = HeaderMap::new();
+        assert_eq!(transcode_bitrate(&headers, true, Some("192")), Some(192));
+    }
+
+    #[test]
+    fn api_key_still_enables_transcoding_without_flag() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-API-Key", HeaderValue::from_static("key"));
+        assert_eq!(transcode_bitrate(&headers, false, Some("192")), Some(192));
+    }
+
+    #[test]
+    fn clients_without_dash_capability_stay_direct() {
+        let headers = HeaderMap::new();
+        assert_eq!(transcode_bitrate(&headers, false, Some("192")), None);
+    }
+
+    #[test]
+    fn lossless_and_out_of_range_bitrates_are_rejected() {
+        let headers = HeaderMap::new();
+        for bitrate in [
+            None,
+            Some(""),
+            Some("lossless"),
+            Some("31"),
+            Some("321"),
+            Some("abc"),
+        ] {
+            assert_eq!(transcode_bitrate(&headers, true, bitrate), None);
+        }
+    }
 }

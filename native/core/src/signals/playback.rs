@@ -29,6 +29,9 @@ pub struct PlayTrackRequest {
     /// range-served original and a DASH transcode.
     #[serde(default)]
     pub bitrate: Option<String>,
+    /// Whether the client can play DASH streams.
+    #[serde(default)]
+    pub accepts_dash: bool,
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -70,6 +73,9 @@ pub struct ProbeStreamRequest {
     pub track: Option<TrackInfo>,
     #[serde(default)]
     pub bitrate: Option<String>,
+    /// Whether the client can play DASH streams.
+    #[serde(default)]
+    pub accepts_dash: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
