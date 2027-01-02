@@ -48,8 +48,7 @@ RUN apk add --no-cache \
     make \
     curl \
     clang-dev \
-    clang-libclang \
-    ffmpeg-dev
+    clang-libclang
 
 COPY Cargo.toml Cargo.lock ./
 COPY native ./native

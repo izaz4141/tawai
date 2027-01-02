@@ -1,12 +1,4 @@
 use std::path::Path;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use std::sync::Arc;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use std::sync::Once;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use std::time::{Duration, Instant};
 
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 use anyhow::Context;
@@ -19,9 +11,6 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 use utoipa::ToSchema;
-
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-use nadeko_core::url::redact_urls;
 
 /// Metadata read from an actual audio file or stream.
 ///
@@ -179,19 +168,17 @@ fn duration_from_ticks(time_base: Option<TimeBase>, ticks: Option<u64>) -> Optio
         .map(|time| time.as_secs_f64())
 }
 
-/// Probe a remote URL with the FFmpeg libraries, forwarding the same headers
-/// used for playback so authenticated sources can be read. Opening the URL
-/// in-process keeps credentials out of process arguments.
+/// Probe a remote URL with ffprobe, routing the request through a temporary
+/// loopback relay so the upstream URL and playback headers never appear in
+/// process arguments.
 ///
-/// Only builds that link FFmpeg can probe; other targets return an error.
+/// Only builds that can spawn processes probe URLs; other targets return an
+/// error.
 pub async fn probe_url(url: &str, headers: &[(String, String)]) -> Result<AudioProbe> {
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     {
-        let url = url.to_string();
-        let headers = headers.to_vec();
-        let mut probe = tokio::task::spawn_blocking(move || probe_with_libav(&url, &headers))
-            .await
-            .map_err(|error| anyhow::anyhow!("probe task failed: {error}"))??;
+        let relay = super::relay::start(url, headers).await?;
+        let mut probe = ffprobe::probe(relay.url()).await?;
         probe.transport = Some("http".to_string());
         Ok(probe)
     }
@@ -237,9 +224,7 @@ pub async fn probe_dash_artifacts(
         tokio::fs::write(&probe_path, &bytes).await?;
 
         let display = probe_path.display().to_string();
-        let mut probe = tokio::task::spawn_blocking(move || probe_with_libav(&display, &[]))
-            .await
-            .map_err(|error| anyhow::anyhow!("probe task failed: {error}"))??;
+        let mut probe = ffprobe::probe(&display).await?;
 
         probe.transport = Some("dash".to_string());
         probe.size_bytes = Some(segment.len() as i64);
@@ -262,102 +247,180 @@ pub async fn probe_dash_artifacts(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-fn probe_with_libav(input: &str, headers: &[(String, String)]) -> Result<AudioProbe> {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = ffmpeg_next::init();
-        ffmpeg_next::format::network::init();
-        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Quiet);
-    });
+mod ffprobe {
+    use std::time::Duration;
 
-    let mut options = ffmpeg_next::Dictionary::new();
-    options.set("rw_timeout", "15000000");
-    if !headers.is_empty() {
-        let mut blob = String::new();
-        for (name, value) in headers {
-            blob.push_str(name);
-            blob.push_str(": ");
-            blob.push_str(value);
-            blob.push_str("\r\n");
-        }
-        options.set("headers", &blob);
+    use anyhow::{Context as _, Result};
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use super::AudioProbe;
+    use nadeko_core::url::redact_urls;
+
+    #[derive(Debug, Default, Deserialize)]
+    struct Output {
+        #[serde(default)]
+        format: Format,
+        #[serde(default)]
+        streams: Vec<Stream>,
     }
 
-    let done = Arc::new(AtomicBool::new(false));
-    let interrupt_done = Arc::clone(&done);
-    let started = Instant::now();
-    let deadline = Duration::from_secs(20);
-    let context = ffmpeg_next::format::input_with_interrupt_and_dictionary(
-        input,
-        move || interrupt_done.load(Ordering::Relaxed) || started.elapsed() >= deadline,
-        options,
-    )
-    .map_err(|error| anyhow::anyhow!("ffmpeg probe failed: {}", redact_urls(&error.to_string())))?;
-    done.store(true, Ordering::Relaxed);
-
-    let mut probe = AudioProbe::default();
-    let format = context.format();
-    probe.container = Some(format.name().to_string());
-    if !format.description().is_empty() {
-        probe.container_long = Some(format.description().to_string());
+    #[derive(Debug, Default, Deserialize)]
+    struct Format {
+        format_name: Option<String>,
+        format_long_name: Option<String>,
+        duration: Option<Value>,
+        bit_rate: Option<Value>,
     }
 
-    if context.duration() > 0 {
-        probe.duration_secs =
-            Some(context.duration() as f64 / f64::from(ffmpeg_next::ffi::AV_TIME_BASE));
-    }
-    if context.bit_rate() > 0 {
-        probe.bitrate_kbps = Some(to_kbps(context.bit_rate()));
+    #[derive(Debug, Default, Deserialize)]
+    struct Stream {
+        codec_type: Option<String>,
+        codec_name: Option<String>,
+        codec_long_name: Option<String>,
+        sample_rate: Option<Value>,
+        channels: Option<Value>,
+        bits_per_sample: Option<Value>,
+        bits_per_raw_sample: Option<Value>,
+        bit_rate: Option<Value>,
+        duration: Option<Value>,
     }
 
-    if let Some(stream) = context.streams().best(ffmpeg_next::media::Type::Audio) {
-        let parameters = stream.parameters();
-        if let Some(codec) = ffmpeg_next::codec::decoder::find(parameters.id()) {
-            probe.codec = Some(codec.name().to_string());
-            if !codec.description().is_empty() {
-                probe.codec_long = Some(codec.description().to_string());
+    pub(super) async fn probe(input: &str) -> Result<AudioProbe> {
+        const TIMEOUT: Duration = Duration::from_secs(20);
+
+        let mut child = tokio::process::Command::new("ffprobe")
+            .arg("-v")
+            .arg("error")
+            .arg("-print_format")
+            .arg("json")
+            .arg("-show_format")
+            .arg("-show_streams")
+            .arg("-rw_timeout")
+            .arg("15000000")
+            .arg(input)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                anyhow::anyhow!("failed to run ffprobe (is ffmpeg installed?): {error}")
+            })?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("failed to capture ffprobe stdout"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("failed to capture ffprobe stderr"))?;
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+
+        let result = tokio::time::timeout(TIMEOUT, async {
+            let stdout_read = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut stdout_buf);
+            let stderr_read = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut stderr_buf);
+            let wait = child.wait();
+            let (_, _, status) = tokio::try_join!(stdout_read, stderr_read, wait)?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await;
+
+        let status = match result {
+            Ok(status) => status?,
+            Err(_) => {
+                let _ = child.kill().await;
+                anyhow::bail!("ffprobe timed out for {}", redact_urls(input));
             }
-        }
-
-        // SAFETY: `parameters` borrows codec parameters owned by `context`,
-        // which is alive for this block.
-        let raw = unsafe { &*parameters.as_ptr() };
-        if raw.sample_rate > 0 {
-            probe.sample_rate_hz = Some(raw.sample_rate as u32);
-        }
-        if raw.ch_layout.nb_channels > 0 {
-            probe.channels = Some(raw.ch_layout.nb_channels as u32);
-        }
-        let bits = if raw.bits_per_raw_sample > 0 {
-            raw.bits_per_raw_sample
-        } else {
-            raw.bits_per_coded_sample
         };
-        if bits > 0 {
-            probe.bit_depth = Some(bits as u32);
-        }
-        if raw.bit_rate > 0 {
-            probe.bitrate_kbps = Some(to_kbps(raw.bit_rate));
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_buf);
+            let detail = stderr_text.trim();
+            let detail = if detail.is_empty() {
+                status.to_string()
+            } else {
+                detail.to_string()
+            };
+            anyhow::bail!(
+                "ffprobe failed for {}: {}",
+                redact_urls(input),
+                redact_urls(&detail)
+            );
         }
 
-        if probe.duration_secs.is_none() {
-            let time_base = stream.time_base();
-            let duration = stream.duration();
-            if duration > 0 && time_base.denominator() > 0 {
-                probe.duration_secs = Some(
-                    duration as f64 * f64::from(time_base.numerator())
-                        / f64::from(time_base.denominator()),
-                );
-            }
-        }
+        let stdout_text = String::from_utf8_lossy(&stdout_buf);
+        parse_output(&stdout_text)
+            .with_context(|| format!("invalid ffprobe output for {}", redact_urls(input)))
     }
 
-    Ok(probe)
-}
+    pub(crate) fn parse_output(json: &str) -> Result<AudioProbe> {
+        let output: Output = serde_json::from_str(json)?;
+        let mut probe = AudioProbe::default();
+        probe.container = output.format.format_name.filter(|value| !value.is_empty());
+        probe.container_long = output
+            .format
+            .format_long_name
+            .filter(|value| !value.is_empty());
 
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-fn to_kbps(bits_per_second: i64) -> i64 {
-    (bits_per_second as f64 / 1000.0).round() as i64
+        let mut duration = positive_f64(output.format.duration.as_ref());
+        let mut bitrate = bitrate_kbps(output.format.bit_rate.as_ref());
+
+        if let Some(stream) = output
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type.as_deref() == Some("audio"))
+        {
+            probe.codec = stream.codec_name.clone().filter(|value| !value.is_empty());
+            probe.codec_long = stream
+                .codec_long_name
+                .clone()
+                .filter(|value| !value.is_empty());
+            probe.sample_rate_hz = positive_u32(stream.sample_rate.as_ref());
+            probe.channels = positive_u32(stream.channels.as_ref());
+            probe.bit_depth = positive_u32(stream.bits_per_raw_sample.as_ref())
+                .or_else(|| positive_u32(stream.bits_per_sample.as_ref()));
+
+            if let Some(value) = positive_f64(stream.duration.as_ref()) {
+                duration = Some(value);
+            }
+            if let Some(value) = bitrate_kbps(stream.bit_rate.as_ref()) {
+                bitrate = Some(value);
+            }
+        }
+
+        probe.duration_secs = duration;
+        probe.bitrate_kbps = bitrate;
+        Ok(probe)
+    }
+
+    fn positive_f64(value: Option<&Value>) -> Option<f64> {
+        let value = match value? {
+            Value::Number(number) => number.as_f64()?,
+            Value::String(text) => text.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        (value.is_finite() && value > 0.0).then_some(value)
+    }
+
+    fn positive_u32(value: Option<&Value>) -> Option<u32> {
+        let value = match value? {
+            Value::Number(number) => number.as_u64()?,
+            Value::String(text) => text.trim().parse::<u64>().ok()?,
+            _ => return None,
+        };
+        if value == 0 {
+            return None;
+        }
+        u32::try_from(value).ok()
+    }
+
+    fn bitrate_kbps(value: Option<&Value>) -> Option<i64> {
+        let bits_per_second = positive_f64(value)?;
+        Some((bits_per_second / 1000.0).round() as i64).filter(|value| *value > 0)
+    }
 }
 
 #[cfg(test)]
@@ -404,13 +467,26 @@ mod tests {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-    #[test]
-    fn probes_pcm_wav_with_libav() {
+    fn ffprobe_available() -> bool {
+        std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn probes_pcm_wav_with_ffprobe() {
+        if !ffprobe_available() {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tone.wav");
         write_pcm_wav(&path, 48_000, 2, 16, 2);
 
-        let probe = probe_with_libav(&path.display().to_string(), &[]).unwrap();
+        let probe = ffprobe::probe(&path.display().to_string()).await.unwrap();
 
         assert_eq!(probe.container.as_deref(), Some("wav"));
         assert_eq!(probe.codec.as_deref(), Some("pcm_s16le"));
@@ -423,10 +499,174 @@ mod tests {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-    #[test]
-    fn libav_probe_error_redacts_url() {
-        let error = probe_with_libav("http://127.0.0.1:1/stream?token=secret", &[]).unwrap_err();
+    #[tokio::test]
+    async fn ffprobe_probe_error_redacts_url() {
+        if !ffprobe_available() {
+            return;
+        }
+        let error = ffprobe::probe("http://127.0.0.1:1/stream?token=secret")
+            .await
+            .unwrap_err();
 
         assert!(!error.to_string().contains("secret"));
+        assert!(!format!("{error:#}").contains("secret"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn parses_ffprobe_json_with_string_and_numeric_fields() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "codec_long_name": "Motion JPEG"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "mp3",
+                    "codec_long_name": "MP3 (MPEG audio layer 3)",
+                    "sample_rate": "44100",
+                    "channels": 2,
+                    "bits_per_raw_sample": "16",
+                    "bit_rate": "128000",
+                    "duration": "123.500000"
+                }
+            ],
+            "format": {
+                "format_name": "mp3",
+                "format_long_name": "MP3 (MPEG audio layer 3)",
+                "duration": "123.456000",
+                "bit_rate": "128000"
+            }
+        }"#;
+
+        let probe = ffprobe::parse_output(json).unwrap();
+
+        assert_eq!(probe.container.as_deref(), Some("mp3"));
+        assert_eq!(
+            probe.container_long.as_deref(),
+            Some("MP3 (MPEG audio layer 3)")
+        );
+        assert_eq!(probe.codec.as_deref(), Some("mp3"));
+        assert_eq!(
+            probe.codec_long.as_deref(),
+            Some("MP3 (MPEG audio layer 3)")
+        );
+        assert_eq!(probe.sample_rate_hz, Some(44_100));
+        assert_eq!(probe.channels, Some(2));
+        assert_eq!(probe.bit_depth, Some(16));
+        assert_eq!(probe.duration_secs, Some(123.5));
+        assert_eq!(probe.bitrate_kbps, Some(128));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn parses_ffprobe_json_with_missing_and_na_fields() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "48000",
+                    "channels": 2,
+                    "duration": "N/A",
+                    "bit_rate": "N/A"
+                }
+            ],
+            "format": {
+                "format_name": "mp4",
+                "duration": "N/A",
+                "bit_rate": "N/A"
+            }
+        }"#;
+
+        let probe = ffprobe::parse_output(json).unwrap();
+
+        assert_eq!(probe.container.as_deref(), Some("mp4"));
+        assert_eq!(probe.codec.as_deref(), Some("aac"));
+        assert_eq!(probe.sample_rate_hz, Some(48_000));
+        assert_eq!(probe.channels, Some(2));
+        assert_eq!(probe.bit_depth, None);
+        assert_eq!(probe.duration_secs, None);
+        assert_eq!(probe.bitrate_kbps, None);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn probe_url_uses_relay_and_forwarded_headers() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if !ffprobe_available() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tone.wav");
+        write_pcm_wav(&path, 44_100, 1, 16, 1);
+        let body = Arc::new(std::fs::read(&path).unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_body = Arc::clone(&body);
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = Arc::clone(&server_body);
+                let requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    requests.lock().unwrap().push(head);
+                    let response_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response_head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let probe = probe_url(
+            &format!("http://127.0.0.1:{port}/tone.wav?token=upstream-secret"),
+            &[(
+                "Authorization".to_string(),
+                "Bearer probe-secret".to_string(),
+            )],
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(probe.transport.as_deref(), Some("http"));
+        assert_eq!(probe.container.as_deref(), Some("wav"));
+        assert_eq!(probe.codec.as_deref(), Some("pcm_s16le"));
+        assert_eq!(probe.sample_rate_hz, Some(44_100));
+        assert_eq!(probe.channels, Some(1));
+        assert_eq!(probe.bit_depth, Some(16));
+
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        let head = requests[0].to_ascii_lowercase();
+        assert!(
+            head.contains("authorization: bearer probe-secret"),
+            "{head}"
+        );
     }
 }
