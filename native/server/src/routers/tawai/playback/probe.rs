@@ -129,7 +129,7 @@ pub async fn handle_probe_stream(
             .into_response();
     }
 
-    let bitrate = transcode_bitrate(&headers, req.bitrate.as_deref());
+    let bitrate = transcode_bitrate(&headers, req.accepts_dash, req.bitrate.as_deref());
     // Mirror `/play`: only a resolved, non-URL file is turned into DASH.
     let transcode =
         bitrate.is_some() && result.resolved_track_id.is_some() && !is_url(&result.file_path);

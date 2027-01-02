@@ -805,6 +805,7 @@ class APIService {
         'id': _newId(),
         'track_id': trackId,
         if (track != null) 'track': track.toJson(),
+        if (!kIsWeb) 'accepts_dash': true,
         if (bitrate != null && bitrate.isNotEmpty && bitrate != 'lossless')
           'bitrate': bitrate,
       };
@@ -880,6 +881,7 @@ class APIService {
         'id': _newId(),
         'track_id': trackId,
         if (track != null) 'track': track.toJson(),
+        if (!kIsWeb) 'accepts_dash': true,
         if (bitrate != null && bitrate.isNotEmpty) 'bitrate': bitrate,
       };
       final response = await _post(
